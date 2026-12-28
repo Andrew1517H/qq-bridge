@@ -619,8 +619,20 @@ export class QqBridge {
       }
       await writeIfAbsent(join(dir, 'README.md'), workspaceReadme(key, dir, new Date().toISOString()))
       const llbotGroupId = this.llbot?.groupForOfficialChat?.(key) ?? null
+      // 映射或模板变化后刷新自动生成段，保留人格正文与用户手写内容。
+      const agentsPath = join(dir, 'AGENTS.md')
+      let agents = ''
+      try { agents = await readFile(agentsPath, 'utf8') } catch { /* generated below */ }
+      const genMarker = '## 会话、聊天记录与工作区（qq-bridge 自动生成）'
+      const baseAgents = agents.includes(genMarker) ? agents.slice(0, agents.indexOf(genMarker)).trimEnd() : agents.trim()
+      const refreshedAgents = (baseAgents.length > 0 ? `${baseAgents}\n` : '# AGENTS\n') + workspaceAgentsNote(key, dir, llbotGroupId)
+      if (refreshedAgents !== agents) await writeFile(agentsPath, refreshedAgents, 'utf8')
       await mkdir(join(dir, 'chat-history', 'llbot'), { recursive: true })
-      await writeIfAbsent(join(dir, 'chat-history', 'README.md'), chatHistoryReadme(key, llbotGroupId))
+      const historyReadme = chatHistoryReadme(key, llbotGroupId)
+      const historyReadmePath = join(dir, 'chat-history', 'README.md')
+      let existingHistoryReadme = ''
+      try { existingHistoryReadme = await readFile(historyReadmePath, 'utf8') } catch { /* generated below */ }
+      if (existingHistoryReadme !== historyReadme) await writeFile(historyReadmePath, historyReadme, 'utf8')
     } catch (error) {
       this.report(`初始化 ${key} 的工作区 ${dir} 失败`, error)
     }
