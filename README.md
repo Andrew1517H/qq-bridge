@@ -28,7 +28,7 @@ Pipeline: **LLBot (NTQQ / OneBot 11) is receive-only** and archives group messag
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 22 node:test cases
+npm test            # build + 23 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```
@@ -64,7 +64,9 @@ Data model: `messages` table (unique per group id + message id; carries `seq`, s
 
 See [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md). The compiled entry is `dist/plugin/index.js`; `cordis.patch.yml`, `locale/`, `icon.svg` ship at package root.
 
-LLBot is **receive-only**: in **Settings → QQ 接入 → LLBot 接入（只收不发）**, fill in the OneBot URLs, token, allowed archive groups/users and message types. Then add `official group openid=LLBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, the plugin prefixes the recent LLBot archive for that group to the prompt and still replies through the official bot API. Use `/new` in QQ to rotate the DSH session for that official chat; the LLBot archive is shared group memory and is not cleared by `/new`.
+LLBot is **receive-only**: in **Settings → QQ 接入 → LLBot 接入（只收不发）**, fill in the OneBot URLs, token, allowed archive groups/users and message types. Then add `official group openid=LLBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, the plugin prefixes the recent LLBot archive for that group to the prompt and still replies through the official bot API.
+
+Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona and knowledge base (e.g. `AGENTS.md`, `frog-lore/`, `kb/`), and get private `people.md`, `records/` and `chat-history/`. For mapped groups, the recent LLBot archive is exported to `chat-history/llbot/group-<id>.md` (controlled by `llbot.historyLimit`); prompts label chat history as read-only reference and the current workspace/request as operable. `sessionTurnLimit` defaults to 50: after 50 completed turns the chat automatically rotates to a new session while old session logs remain searchable via DSH `session_search` (scoped per workspace).
 
 Protocol details and the live verification checklist are in [docs/llbot-integration.md](docs/llbot-integration.md). Standalone CLIs: `npm run llbot:probe -- --group <group-id> --wait 30 --count 1`, `npm run llbot:archive`.
 

@@ -25,7 +25,6 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import schema from '@deepseek-ai/schemastery'
 import { QqBridge } from './bridge.js'
-import { GUEST_PRESET_ID, guestPresetDefinition } from './guest-preset.js'
 import { resolveTiers } from './tenancy.js'
 import { normalizeLlbotSettings } from './llbot-service.js'
 
@@ -130,6 +129,10 @@ export const Config = schema.object({
     .description('每个 QQ 聊天一个独立工作区目录：各自的项目记忆、AGENTS.md 与文件互不可见。关闭时全部聊天共用 workspacePath（= r19 的行为）。'),
   workspaceRoot: schema.string()
     .description('开启 perChatWorkspace 后，每个聊天的工作区落在 <root>/<kind>-<id>；省略时用 workspacePath。'),
+  workspaceTemplateDir: schema.string().default('')
+    .description('新聊天工作区的初始化模板目录（例如放 AGENTS.md、frog-lore/、kb/）；创建时复制进工作区。每个聊天自己的 people.md、records/、chat-history/ 单独生成，不共享。'),
+  sessionTurnLimit: schema.number().default(50)
+    .description('每个聊天的当前会话完成多少轮后自动换代（旧会话保留可 search）；0 = 关闭。'),
   agentPreset: schema.string()
     .description('QQ 会话使用的 agent 预设 id；省略时用预设注册表的默认值。不给预设的话会话几乎不带工具。'),
   attachToWorkspace: schema.boolean().default(true)
@@ -144,8 +147,6 @@ export const Config = schema.object({
         .description('工具白名单；给了它就只允许这些工具。工具名写错不会报错，只是永远用不上。'),
       deny: schema.array(schema.string())
         .description('工具黑名单，优先于白名单。'),
-      preset: schema.string()
-        .description('这一档的会话挂哪个 agent preset；省略则用本插件的 agentPreset（或注册表默认）。给访客档挂一个不含 agent-instructions 的 preset，它连全局 AGENTS.md 与记忆条目都进不了上下文——那是工具层拦不住的一层。'),
     })).default({})
       .description('按档名覆盖内置档位；只覆盖你给出的字段（例如只写 allow 就沿用内置的 paths）。'),
     users: schema.dict(schema.string()).default({})
@@ -187,13 +188,14 @@ export const Config = schema.object({
       includeMediaPaths: schema.boolean().default(true).description('上下文里是否带已存媒体的本地路径（模型可据路径读取归档媒体）。'),
     }).default({ limit: 30, maxChars: 12000, includeMediaPaths: true })
       .description('官方机器人被 @ 时注入的群聊上下文：按时间顺序的归档文本 + 引用快照 + 已存媒体清单；当前被 @ 的消息单独附在末尾。'),
+    historyLimit: schema.number().default(500).description('导出到该聊天工作区 chat-history/llbot/ 的最近归档条数上限（0 = 不导出）；仅按群映射导出。'),
     maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
   }).default({
     enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
     dataDir: '', groups: [], users: [],
     messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
     groupMap: '',
-    context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, maxMediaBytes: 20 * 1024 * 1024,
+    context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, historyLimit: 500, maxMediaBytes: 20 * 1024 * 1024,
   }).description('LLBot（LuckyLilliaBot / NTQQ）只收归档：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取上下文；LLBot 从不发消息。设置页可调群/用户/消息类型/群映射/上下文。'),
 })
 
@@ -245,39 +247,6 @@ export function readCommands(raw, fallback) {
     unknown: source.unknown === 'pass' ? 'pass' : 'hint',
     guest: source.guest === undefined ? fallback.guest === true : source.guest === true,
   }
-}
-
-/**
- * 配置里有档位引用了 `qq-guest` 时，把它注册进预设注册表。
- *
- * 只在真的被引用时才注册——一个没人用的 preset 会平白多出一棵要激活的组合树。
- * 注册失败不阻止插件工作：受限档拿不到它就会回落到插件的 `agentPreset`（隔离少一层，
- * 但会话照常可用），所以这里只报告、不抛。
- * @param ctx - 插件上下文。
- * @param config - 解析后的配置。
- * @param report - 非致命失败上报。
- */
-function registerGuestPreset(ctx, config, report) {
-  const referenced = new Set(Object.values(config.permissions.tiers)
-    .map(tier => (tier !== null && typeof tier === 'object' ? tier.preset : undefined))
-    .filter(preset => typeof preset === 'string' && preset.length > 0))
-  if (!referenced.has(GUEST_PRESET_ID)) return
-  ctx.inject(['agentPresets'], scoped => {
-    const presets = scoped.get('agentPresets')
-    if (presets === undefined || presets === null || typeof presets.register !== 'function') {
-      report(`这个 profile 没有 agentPresets 服务，${GUEST_PRESET_ID} 没有注册；受限档的会话会回落到默认预设（隔离少一层）`)
-      return
-    }
-    const pending = Promise.resolve(presets.register(guestPresetDefinition()))
-    void pending.catch(error => {
-      report(`注册预设 ${GUEST_PRESET_ID} 失败；受限档的会话会回落到默认预设（隔离少一层）`, error)
-    })
-    scoped.effect(() => () => {
-      void pending
-        .then(dispose => { if (typeof dispose === 'function') return dispose() })
-        .catch(() => {})
-    })
-  })
 }
 
 /**
@@ -334,6 +303,12 @@ export function readConfig(raw) {
     // 没给 workspaceRoot 就退化成共享目录当根（于是每人一个子目录），
     // 而不是退化成 Host 进程的 cwd——那是 checkout 目录，绝不该成为 QQ 的工作区。
     workspaceRoot: text(seeded.workspaceRoot) ?? text(seeded.workspacePath) ?? fallback.workspacePath,
+    workspaceTemplateDir: text(seeded.workspaceTemplateDir) ?? '',
+    sessionTurnLimit: (() => {
+      const n = Number(seeded.sessionTurnLimit)
+      if (!Number.isFinite(n) || n < 0) return 50
+      return Math.floor(n)
+    })(),
     permissions: readPermissions(seeded.permissions, fallback.permissions),
     // QQ 会话用哪个 agent 预设；不给就用注册表的默认预设。
     // 不给预设的话会话几乎没有工具（web 组合把进程级工具行禁用了，工具由预设按会话挂载）。
@@ -381,12 +356,6 @@ export async function apply(ctx, rawConfig) {
       report('LLBot 接入启动失败', error)
     }
   }
-
-  // 受限档的会话挂的是 `qq-guest`（见 `permissions.tiers.<档>.preset`）：它不挂
-  // `agent-instructions`，所以访客连全局 AGENTS.md 与末尾的记忆条目都看不到——那是 guard
-  // 拦不住的一层。由插件注册而不是写 profile 行，是因为**新增的 profile 行只在启动时被收走**，
-  // 而插件注册随激活即时生效，不必为它重启服务。
-  registerGuestPreset(ctx, config, report)
 
   ctx.effect(() => ctx.commands.register({
     name: 'qq',

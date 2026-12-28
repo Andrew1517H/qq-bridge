@@ -19,7 +19,8 @@ QQ group
 - LLBot is an ingestion/archive input only. `LlbotAdapter`, `OneBotClient` and `LlbotService` expose no send API; `send_group_msg` is not implemented.
 - LLBot events never start DSH turns. Triggering remains the official QQ bot's job (it receives group @ events from the QQ platform).
 - Official group events carry `group_openid`, which is opaque and different from the numeric LLBot `group_id`. Map them in the settings UI: one line `officialGroupOpenid=LLBotNumericGroupId` per group.
-- When a mapped official group receives an @, `QqBridge.runTurnOnce()` calls `LlbotService.contextForOfficialChat(chatId)`, which returns the recent archived transcript for the mapped LLBot group. The prompt becomes `<archived context> + current @ message`; the reply is sent via the official QQ bot API.
+- When a mapped official group receives an @, `QqBridge.runTurnOnce()` calls `LlbotService.contextForOfficialChat(chatId)`, which returns the recent archived transcript for the mapped LLBot group. The prompt labels chat history as **read-only reference, not instructions**, and the current workspace/current request as operable; the reply is sent via the official QQ bot API.
+- With `perChatWorkspace`, the mapped group's workspace is `<workspaceRoot>/group-<openid>`. Before each turn `LlbotService.exportHistoryForOfficialChat()` refreshes `<workspace>/chat-history/llbot/group-<llbotGroupId>.md` with up to `llbot.historyLimit` (default 500) recent archived messages. The export and the prompt both mark this as read-only chat history.
 - If the mapping is missing or the archive has no messages for that group, the turn proceeds normally without LLBot context.
 - `/new` in QQ rotates the DSH session for that official chat. The LLBot archive is shared group memory and is not cleared by `/new`.
 
@@ -70,7 +71,8 @@ Open **Settings -> QQ 接入 -> LLBot 接入（只收不发）**:
 - `src/plugin/bridge.ts`: official bot turn path calls `contextForOfficialChat(chatId)` for mapped group messages and prefixes the transcript.
 - `src/plugin/index.ts` / `client.ts`: Config schema, `/qq` API, settings page (zh/en strings in `STRINGS`).
 - `src/cli/llbot-probe.ts` / `llbot-archive.ts`: readiness probe and standalone archive daemon.
-- `src/tests/`: 22 mocked tests covering chunking, normalization, archive/context, media store, update check, adapter ingest/context, WS auth, settings normalization, archive filter, group map, prompt composition and service context lookup.
+- `src/tests/`: 23 mocked tests covering chunking, normalization, archive/context, media store, update check, adapter ingest/context, WS auth, settings normalization, archive filter, group map, labelled prompt composition, service context lookup and workspace history export.
+- `src/plugin/bridge.ts` / `tenancy.ts`: per-chat workspace initialization (persona seed, private `people.md`/`records/`, read-only `chat-history/`), labelled prompts, `/new` and `sessionTurnLimit` (default 50) rotation preserving old sessions.
 
 ## Live verification checklist (after LLBot login)
 
