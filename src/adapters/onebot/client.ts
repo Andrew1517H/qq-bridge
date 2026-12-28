@@ -1,4 +1,4 @@
-import type { OneBotActionResponse, OneBotMessageEvent, OneBotMessageSegment } from './types.js'
+import type { OneBotActionResponse, OneBotMessageEvent } from './types.js'
 
 export type EventHandler = (event: OneBotMessageEvent) => void | Promise<void>
 
@@ -80,14 +80,6 @@ export class OneBotClient {
 
   async getGroupMemberInfo(groupId: string | number, userId: string | number) {
     return this.call('get_group_member_info', { group_id: Number(groupId), user_id: Number(userId) })
-  }
-
-  async sendGroupMsg(groupId: string | number, message: OneBotMessageSegment[] | string, options: { autoEscape?: boolean } = {}): Promise<{ message_id?: number | string }> {
-    return this.call('send_group_msg', {
-      group_id: Number(groupId),
-      message,
-      auto_escape: options.autoEscape ?? false,
-    })
   }
 
   async getMsg(messageId: string | number) {

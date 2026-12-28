@@ -27,7 +27,7 @@ import schema from '@deepseek-ai/schemastery'
 import { QqBridge } from './bridge.js'
 import { GUEST_PRESET_ID, guestPresetDefinition } from './guest-preset.js'
 import { resolveTiers } from './tenancy.js'
-import { normalizeLlbotSettings } from './llbot-transport.js'
+import { normalizeLlbotSettings } from './llbot-service.js'
 
 /** 仅供单测构造使用的再导出：插件入口是下面的 `apply`，这个类不是入口。 */
 export { QqBridge }
@@ -164,45 +164,37 @@ export const Config = schema.object({
     .description('DSH 的 home 目录；状态文件落在 <dshHome>/qq-bridge/state.json。默认依次取 config.dshHome → 环境变量 DSH_HOME → ~/.dsh，这是本插件唯一会读的环境变量。'),
   llbot: schema.object({
     enabled: schema.boolean().default(false)
-      .description('启用 LLBot（NTQQ / OneBot 11）接入：归档群消息、按触发规则进 DSH 回合，回复经 LLBot 发回。与上面的官方 QQ 机器人相互独立，可单独开启。'),
+      .description('启用 LLBot（NTQQ / OneBot 11）只收归档：连接 LLBot 归档允许群的消息和媒体；从不发送消息，也不自行触发 DSH 回合。官方 QQ 机器人被 @ 时按群映射读取归档上下文并回复。'),
     apiBase: schema.string().default('http://127.0.0.1:3000')
-      .description('LLBot OneBot 11 HTTP 动作地址（默认本机回环 3000）；服务器上 LLBot 的 HTTP 适配器监听在同一地址。'),
+      .description('LLBot OneBot 11 HTTP 动作地址（默认本机回环 3000）；服务器上 LLBot 的 HTTP 适配器监听在同一地址。插件只用它做登录检查，不用来发消息。'),
     wsUrl: schema.string().default('ws://127.0.0.1:3001')
       .description('LLBot OneBot 11 正向 WebSocket 事件地址（默认本机回环 3001）；token 会以 access_token 查询参数附在 ws URL 上。'),
     accessTokenRef: schema.string().default('LLBOT_ACCESS_TOKEN')
       .description('LLBot access token 在 DSH 凭据服务里的引用名；页面里填 token 会写入这里指向的凭据，不写进设置文件或仓库。'),
     dataDir: schema.string().default('')
-      .description('LLBot 归档目录（SQLite + media + 出站临时文件）；留空默认 <dshHome>/qq-bridge/llbot。'),
-    stickersDir: schema.string().default('')
-      .description('本地表情库目录（index.json 或图片文件）；留空则不启用表情库。'),
+      .description('LLBot 归档目录（SQLite + media）；留空默认 <dshHome>/qq-bridge/llbot。'),
     groups: schema.array(schema.string()).default([])
-      .description("允许归档/处理的 QQ 群号列表；空数组=不处理任何群，['*']=全部群。也可以写 '123456,789012' 这样的字符串。"),
+      .description("允许归档的 QQ 群号列表；空数组=不归档任何群，['*']=全部群。也可以写 '123456,789012' 这样的字符串。"),
     users: schema.array(schema.string()).default([])
-      .description("允许触发回合的 QQ 号列表；空数组或 ['*']=允许群内所有用户，否则只允许列出的用户触发。"),
-    triggers: schema.object({
-      onMention: schema.boolean().default(true).description('消息 @ 到机器人自己时触发（@全体成员不算）。'),
-      onReply: schema.boolean().default(true).description('消息引用了机器人发过的消息时触发（需要归档里有被引用消息的发送者记录）。'),
-      onKeyword: schema.boolean().default(false).description('消息包含关键词时触发。'),
-      keywords: schema.array(schema.string()).default([]).description('关键词列表（不区分大小写，子串匹配；onKeyword 打开才生效）。'),
-      onAll: schema.boolean().default(false).description('放行所有符合群/用户/消息类型条件的消息，不看触发条件。'),
-      messageTypes: schema.array(schema.string()).default(['text', 'image', 'sticker']).description('允许触发的内容类型：text / image / sticker / record / video / file / forward / other；消息至少包含其中一种。'),
-      cooldownMs: schema.number().default(2000).description('同一个群两次触发的最小间隔（毫秒），防刷屏；0 = 不限制。'),
-    }).default({ onMention: true, onReply: true, onKeyword: false, keywords: [], onAll: false, messageTypes: ['text', 'image', 'sticker'], cooldownMs: 2000 })
-      .description('LLBot 触发规则；只在触发了才进 DSH 回合，所有允许群的消息都会归档（含媒体）。'),
+      .description("允许归档的 QQ 号列表；空数组或 ['*']=允许群内所有用户，否则只归档列出的用户。"),
+    messageTypes: schema.array(schema.string()).default(['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'])
+      .description('允许归档的内容类型：text / image / sticker / record / video / file / forward / other；消息至少包含其中一种才归档。'),
+    groupMap: schema.string().default('')
+      .description('官方群 openid 到 LLBot 数字群号的映射，每行 openid=群号（也接受对象形式）。只有映射到的官方群被 @ 时，才把该 LLBot 群归档拼进上下文。'),
     context: schema.object({
       limit: schema.number().default(30).description('注入 DSH 的最近归档消息条数上限。'),
       maxChars: schema.number().default(12000).description('注入 DSH 的群上下文文本字符上限（超出从最旧消息截断，保留最新）。'),
-      includeMediaPaths: schema.boolean().default(true).description('上下文里是否带已存媒体的本地路径（模型可据此用 [[img: 路径]] 回发）。'),
+      includeMediaPaths: schema.boolean().default(true).description('上下文里是否带已存媒体的本地路径（模型可据路径读取归档媒体）。'),
     }).default({ limit: 30, maxChars: 12000, includeMediaPaths: true })
-      .description('群聊上下文拼接：按时间顺序的归档文本 + 引用快照 + 已存图片清单，当前消息单独附在末尾。'),
-    sendChunkLimit: schema.number().default(4000).description('回复分段上限（字符）；超长回复按段落/换行/句末边界拆分。'),
-    maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站媒体 / 出站文件的大小上限（字节）。'),
+      .description('官方机器人被 @ 时注入的群聊上下文：按时间顺序的归档文本 + 引用快照 + 已存媒体清单；当前被 @ 的消息单独附在末尾。'),
+    maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
   }).default({
     enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
-    dataDir: '', stickersDir: '', groups: [], users: [],
-    triggers: { onMention: true, onReply: true, onKeyword: false, keywords: [], onAll: false, messageTypes: ['text', 'image', 'sticker'], cooldownMs: 2000 },
-    context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, sendChunkLimit: 4000, maxMediaBytes: 20 * 1024 * 1024,
-  }).description('LLBot（LuckyLilliaBot / NTQQ）接入：OneBot 11 归档 + 群聊上下文 + 触发规则 + 发送。设置页可覆盖群/用户/触发条件/消息类型等。'),
+    dataDir: '', groups: [], users: [],
+    messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
+    groupMap: '',
+    context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, maxMediaBytes: 20 * 1024 * 1024,
+  }).description('LLBot（LuckyLilliaBot / NTQQ）只收归档：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取上下文；LLBot 从不发消息。设置页可调群/用户/消息类型/群映射/上下文。'),
 })
 
 /**
@@ -652,7 +644,7 @@ function statusExtras(snapshot) {
   }
   if (snapshot.llbot?.enabled === true) {
     const lb = snapshot.llbot
-    lines.push(`LLBot：${lb.running ? '运行中' : '未运行'}${lb.selfId ? `（QQ ${lb.selfId}）` : ''}；已归档 ${lb.stats?.archived ?? 0}，已触发 ${lb.stats?.triggered ?? 0}，跳过 ${lb.stats?.skipped ?? 0}${lb.lastError ? `；最近错误：${lb.lastError}` : ''}`)
+    lines.push(`LLBot（只收不发）：${lb.running ? '运行中' : '未运行'}${lb.selfId ? `（QQ ${lb.selfId}）` : ''}；已归档 ${lb.stats?.archived ?? 0}，跳过 ${lb.stats?.skipped ?? 0}${lb.lastError ? `；最近错误：${lb.lastError}` : ''}`)
   }
   if (snapshot.lastError !== null) lines.push(`最近错误：${snapshot.lastError}`)
   if (snapshot.queueDepth > 0) lines.push(`排队中：${snapshot.queueDepth} 条`)

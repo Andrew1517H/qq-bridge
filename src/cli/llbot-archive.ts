@@ -10,7 +10,6 @@ export interface ArchiveConfig {
   dataDir: string
   dbPath: string
   mediaDir: string
-  stickersDir?: string
   groups: string[]
   maxMediaBytes?: number
 }
@@ -26,7 +25,6 @@ export function readArchiveConfig(env: NodeJS.ProcessEnv = process.env): Archive
     dataDir,
     dbPath: env.QQ_BRIDGE_DB_PATH || path.join(dataDir, 'qq-bridge.sqlite'),
     mediaDir: env.QQ_BRIDGE_MEDIA_DIR || path.join(dataDir, 'media'),
-    stickersDir: env.QQ_BRIDGE_STICKERS_DIR || undefined,
     groups,
     maxMediaBytes: Number.isFinite(maxMb) && maxMb > 0 ? Math.floor(maxMb * 1024 * 1024) : undefined,
   }
@@ -42,7 +40,6 @@ async function main(): Promise<void> {
     accessToken: cfg.accessToken,
     dbPath: cfg.dbPath,
     mediaDir: cfg.mediaDir,
-    stickersDir: cfg.stickersDir,
     groupWhitelist: cfg.groups,
     maxMediaBytes: cfg.maxMediaBytes,
     reconnectMs: 3000,

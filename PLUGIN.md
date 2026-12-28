@@ -13,7 +13,8 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 - Long replies are split by paragraph/newline (up to 4000 characters); markdown has an automatic plain-text fallback; long turns support streamed message segments and can be interrupted by a new message.
 - Inbound image attachments are downloaded into the conversation; text-less image messages are handled; non-image attachments produce a text note.
 - Outbound images: a reply line containing only `[[img: relative/path]]` uploads a workspace-local file via chunked upload and delivers it as a QQ rich-media message (up to 5 files per reply).
-- Observability via the settings page and `GET /api/qq-bridge`.
+- **Receive-only LLBot archive**: LLBot (NTQQ / OneBot 11) only receives and archives group messages/media (SQLite plus SHA-256 media files); it never sends messages and never starts DSH turns. When the official QQ bot is mentioned, the plugin resolves `official group openid -> LLBot group id`, reads the recent archive, prefixes it to the prompt, and replies through the official bot API.
+- Observability via the settings page and `GET /api/qq-bridge`, including LLBot archived/skipped counts and the last injected context.
 
 ## Plugin source layout
 
@@ -24,6 +25,7 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 | `src/plugin/qq-commands.ts` | QQ-side slash commands (including model and reasoning effort selection) |
 | `src/plugin/tenancy.ts` / `guest-preset.ts` | Per-chat workspace, permission tiers, guest preset |
 | `src/plugin/qq-onboard.ts` | Pure protocol part of the onboarding flow |
+| `src/plugin/llbot-service.ts` | Receive-only archive service: LLBot ingest filter, archive stats, group map and official-bot context lookup (no send methods) |
 | `src/plugin/index.ts` | Plugin entry, Config, `/qq` command and settings API |
 | `src/plugin/client.ts` | DSH settings page client (React, `window.__ModuleLoader__`) |
 
@@ -31,7 +33,7 @@ Core/adapter and plugin-build checks live in `src/tests/` and run through `npm t
 
 ## Configuration
 
-Use DSH credential references `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`; never commit plaintext credentials. Configuration keys and defaults are defined by `Config` in `src/plugin/index.ts` and documented in the comments of `cordis.patch.yml` (workspace paths, permission tiers, markdown, streaming, attachments, images, timeouts, `interruptOnInbound`, etc.).
+Use DSH credential references `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`; the LLBot token uses `LLBOT_ACCESS_TOKEN`; never commit plaintext credentials. Configuration keys and defaults are defined by `Config` in `src/plugin/index.ts` and documented in the comments of `cordis.patch.yml` (workspace paths, permission tiers, markdown, streaming, attachments, images, timeouts, `interruptOnInbound`, `llbot.groups/users/messageTypes/groupMap/context`, etc.). Settings page zh/en copy lives in `STRINGS` in `src/plugin/client.ts`; rendering code only references keys.
 
 ## Note
 

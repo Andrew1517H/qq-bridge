@@ -6,11 +6,12 @@ TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) 
 - `npm ci && npm test` — build + 22 `node:test` cases (Node >= 24 required for `node:sqlite`).
 - `npm run update-check [-- --json]` — compare local package version/git commit with GitHub.
 - `bash scripts/deploy-plugin.sh` — test, stage, back up, swap the deployed plugin directory, restart the DSH service.
-- `atlas state / tree / check` — optional repository inspection; the atlas MCP tools are available in the DSH session when the atlas plugin is installed.
+- `atlas state / tree / check` — run `atlas check .` before opening a PR and keep it PASS (secret scan, README length, temp files, local links).
 
 ## Development workflow
 - Do feature work on a branch (`feat/...`, `fix/...`), open a PR, and let CI pass before merging to `main`.
 - CI (`.github/workflows/ci.yml`) runs `npm ci && npm test` plus a secret-pattern scan on push/PR to `main` and on manual dispatch.
+- Before committing, run `atlas check .` and keep the result PASS; keep README/PLUGIN/AGENTS and i18n zh/en keys in sync.
 - There is no npm publish: `private: true` is intentional, the GitHub repository is public. License is MIT.
 
 ## CD (explicit, pull-based)
@@ -22,5 +23,5 @@ TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) 
 
 ## Rules
 - Never commit credentials, tokens, QQ account identifiers or server secrets. Keep deployment config with secrets outside the repository.
-- Keep the LLBot adapter independent of the DSH plugin; the plugin still uses the QQ Official Bot API until LLBot login is wired in.
+- LLBot is receive-only: the adapter, OneBot client and DSH plugin must never send messages through LLBot. Official QQ bot turns resolve `llbot.groupMap` (official group openid -> LLBot numeric group id) and prefix archived LLBot context; the reply still goes through the QQ Official Bot API.
 - Keep personal paths, IPs and identifiers out of source, docs, tests and fixtures. Use documentation addresses such as `127.0.0.1` or `example.test`.

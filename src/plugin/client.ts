@@ -28,7 +28,9 @@ window.__ModuleLoader__.load({
     /** 状态轮询间隔：gateway 的连接过程是异步的。 */
     const POLL_MS = 5000
 
-    const STRINGS = {
+    const LLBOT_MESSAGE_TYPES = ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other']
+
+const STRINGS = {
       zh: {
         title: 'QQ 接入',
         intro: '把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应一个独立会话，模型的回复走机器人 API 发回去。未授权的人会收到配对码，你在这里放行。',
@@ -117,37 +119,37 @@ window.__ModuleLoader__.load({
         noDefaultModel: '（默认模型未取到）',
         chatIdPlaceholder: '（留空=用发送者）',
         pendingKindSuffix: '（{kind}）',
-        llbotTitle: 'LLBot 接入（NTQQ / OneBot 11）',
-        llbotHint: '通过 LLBot 的 OneBot 11 接口归档群聊并接入 DSH。先在 LLBot 里配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 监听与 token；这里可调整允许的群、用户、触发条件、消息类型、上下文与分段，保存即时生效。协议与部署见仓库 docs/llbot-integration.md。',
-        llbotEnabled: '启用 LLBot 接入（保存后生效）',
-        llbotApi: 'HTTP API 地址',
-        llbotWs: 'WebSocket 地址',
+        llbotTitle: 'LLBot 接入（只收不发 · NTQQ / OneBot 11）',
+        llbotHint: 'LLBot 只负责接收并归档群消息与媒体，从不发送消息，也不会自行触发 DSH。官方 QQ 机器人被 @ 时，按「群映射」读取对应 LLBot 群的最近归档并拼进上下文后回复。先在 LLBot 里配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；这里调整归档范围、消息类型、群映射与上下文，保存即时生效。协议与部署见仓库 docs/llbot-integration.md。',
+        llbotEnabled: '启用 LLBot 只收归档（保存后生效）',
+        llbotApi: 'HTTP API 地址（仅登录检查）',
+        llbotWs: 'WebSocket 地址（收消息）',
+        llbotApiPlaceholder: 'http://127.0.0.1:3000',
+        llbotWsPlaceholder: 'ws://127.0.0.1:3001',
         llbotToken: 'Access token',
         llbotTokenPlaceholder: '留空表示不改（写入 DSH 凭据服务）',
-        llbotGroups: '允许的群号（逗号分隔；* = 全部；留空 = 不处理任何群）',
-        llbotUsers: '允许的用户 QQ（逗号分隔；留空或 * = 群内全部用户）',
-        llbotTriggers: '触发条件（满足任一即触发）',
-        llbotOnMention: '被 @ 机器人自己',
-        llbotOnReply: '回复机器人的消息',
-        llbotOnKeyword: '包含关键词',
-        llbotKeywords: '关键词（逗号分隔，不区分大小写）',
-        llbotOnAll: '所有允许的消息都触发',
-        llbotMsgTypes: '允许的消息类型（至少包含一种才触发）',
-        llbotCooldown: '同群冷却（毫秒）',
+        llbotGroups: '允许归档的群号（逗号分隔；* = 全部；留空 = 不归档任何群）',
+        llbotUsers: '允许归档的用户 QQ（逗号分隔；留空或 * = 群内全部用户）',
+        llbotGroupsPlaceholder: '123456789 或 *',
+        llbotUsersPlaceholder: '10001, 10002 或留空',
+        llbotMsgTypes: '允许归档的消息类型（至少包含一种）',
+        llbotGroupMap: '官方群 → LLBot 群映射（每行 openid=群号）',
+        llbotGroupMapPlaceholder: '官方群 openid=LLBot 数字群号（每行一条）',
         llbotContextLimit: '上下文条数上限',
         llbotContextChars: '上下文字符上限',
         llbotSave: '保存 LLBot 设置',
-        llbotStatusTitle: 'LLBot 状态',
+        llbotStatusTitle: 'LLBot 状态（只收不发）',
         llbotRunning: '运行中',
         llbotStopped: '未运行',
         llbotTokenState: 'Token',
-        llbotSelfId: '机器人 QQ',
-        llbotStats: '归档 / 触发 / 跳过',
-        llbotLastEvent: '最近消息',
-        llbotLastTrigger: '最近触发',
+        llbotSelfId: '归档 QQ 账号',
+        llbotStats: '已归档 / 跳过',
+        llbotLastEvent: '最近归档',
+        llbotLastContext: '最近注入上下文',
+        llbotContextSummary: '{groupId} 群 · {messages} 条 · {chars} 字',
         llbotSaved: 'LLBot 设置已保存',
         llbotDataDir: '归档目录',
-        llbotDisabledHint: '先勾选启用并填写群号（或 *）与 token，再保存。',
+        llbotDisabledHint: '先勾选启用并填写归档群号（或 *）、token，并在上方填好群映射，再保存。',
       },
       en: {
         title: 'QQ bridge',
@@ -237,37 +239,37 @@ window.__ModuleLoader__.load({
         noDefaultModel: '(no default model resolved)',
         chatIdPlaceholder: '(empty = the sender)',
         pendingKindSuffix: ' ({kind})',
-        llbotTitle: 'LLBot (NTQQ / OneBot 11)',
-        llbotHint: 'Archive group chats and connect them to DSH through LLBot OneBot 11. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) listeners plus a token in LLBot first. Allowed groups/users, triggers, message types, context and chunking can be tuned below and apply on save. See docs/llbot-integration.md.',
-        llbotEnabled: 'Enable LLBot (applies on save)',
-        llbotApi: 'HTTP API base',
-        llbotWs: 'WebSocket URL',
+        llbotTitle: 'LLBot ingest (receive-only · NTQQ / OneBot 11)',
+        llbotHint: 'LLBot only receives and archives group messages and media. It never sends messages and never triggers DSH turns. When the official QQ bot is mentioned, it reads the recent archive for the mapped LLBot group and prefixes it to the prompt before replying. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token in LLBot first. Archive scope, message types, group map and context settings apply on save. See docs/llbot-integration.md.',
+        llbotEnabled: 'Enable LLBot ingest (applies on save)',
+        llbotApi: 'HTTP API base (login check only)',
+        llbotWs: 'WebSocket URL (incoming events)',
+        llbotApiPlaceholder: 'http://127.0.0.1:3000',
+        llbotWsPlaceholder: 'ws://127.0.0.1:3001',
         llbotToken: 'Access token',
         llbotTokenPlaceholder: 'Leave blank to keep (stored in the DSH credential service)',
-        llbotGroups: 'Allowed group ids (comma separated; * = all; empty = no group)',
-        llbotUsers: 'Allowed user QQ ids (comma separated; empty or * = all users in allowed groups)',
-        llbotTriggers: 'Triggers (any enabled one fires)',
-        llbotOnMention: 'Mentioned the bot itself',
-        llbotOnReply: 'Reply to a bot message',
-        llbotOnKeyword: 'Contains a keyword',
-        llbotKeywords: 'Keywords (comma separated, case-insensitive)',
-        llbotOnAll: 'Every allowed message fires',
-        llbotMsgTypes: 'Allowed message types (at least one must be present)',
-        llbotCooldown: 'Per-group cooldown (ms)',
+        llbotGroups: 'Group ids to archive (comma separated; * = all; empty = none)',
+        llbotUsers: 'User QQ ids to archive (comma separated; empty or * = all users in allowed groups)',
+        llbotGroupsPlaceholder: '123456789 or *',
+        llbotUsersPlaceholder: '10001, 10002 or empty',
+        llbotMsgTypes: 'Message types to archive (at least one must be present)',
+        llbotGroupMap: 'Official group → LLBot group map (one openid=group id per line)',
+        llbotGroupMapPlaceholder: 'official group openid=LLBot numeric group id (one per line)',
         llbotContextLimit: 'Context message limit',
         llbotContextChars: 'Context character limit',
         llbotSave: 'Save LLBot settings',
-        llbotStatusTitle: 'LLBot status',
+        llbotStatusTitle: 'LLBot status (receive-only)',
         llbotRunning: 'running',
         llbotStopped: 'stopped',
         llbotTokenState: 'Token',
-        llbotSelfId: 'Bot QQ',
-        llbotStats: 'archived / triggered / skipped',
-        llbotLastEvent: 'Last message',
-        llbotLastTrigger: 'Last trigger',
+        llbotSelfId: 'Archive QQ account',
+        llbotStats: 'archived / skipped',
+        llbotLastEvent: 'Last archived',
+        llbotLastContext: 'Last injected context',
+        llbotContextSummary: '{groupId} group · {messages} messages · {chars} chars',
         llbotSaved: 'LLBot settings saved',
         llbotDataDir: 'Archive directory',
-        llbotDisabledHint: 'Tick enable, fill in groups (or *) and a token, then save.',
+        llbotDisabledHint: 'Tick enable, fill in archive groups (or *), a token and the group map above, then save.',
       },
     }
 
@@ -375,10 +377,14 @@ window.__ModuleLoader__.load({
         if (llbotForm !== null || llbot?.settings === null || llbot?.settings === undefined) return
         const s = llbot.settings
         setLlbBotForm(s)
+        const map = s.groupMap
+        const mapText = typeof map === 'string'
+          ? map
+          : Object.entries(map ?? {}).map(([key, value]) => key + '=' + value).join('\n')
         setLlbBotText({
           groups: (s.groups ?? []).join(', '),
           users: (s.users ?? []).join(', '),
-          keywords: (s.triggers?.keywords ?? []).join(', '),
+          groupMap: mapText,
         })
       }, [llbot?.settings, llbotForm])
 
@@ -508,13 +514,25 @@ window.__ModuleLoader__.load({
               }, { primary: true })))))
 
       const splitList = (value) => String(value ?? '').split(/[\s,，]+/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+      const parseGroupMap = (value) => {
+        const out = {}
+        for (const line of String(value ?? '').split(/\n+/u)) {
+          const match = /^\s*(?:group:)?([^=:\s]+)\s*[=:]\s*(\d+)\s*$/u.exec(line)
+          if (match) out[match[1]] = match[2]
+        }
+        return out
+      }
       const lb = llbotForm
-      const lbText = llbotText ?? { groups: '', users: '', keywords: '' }
+      const lbText = llbotText ?? { groups: '', users: '', groupMap: '' }
       const setLb = (patch) => setLlbBotForm((cur) => ({ ...(cur ?? {}), ...patch }))
-      const setLbTrigger = (patch) => setLb({ triggers: { ...((lb ?? {}).triggers ?? {}), ...patch } })
       const setLbContext = (patch) => setLb({ context: { ...((lb ?? {}).context ?? {}), ...patch } })
       const lbInput = (value, onChange, placeholder, type) => h('input', {
         className: 'dshqq-input', type: type ?? 'text', value: value ?? '', placeholder: placeholder ?? '',
+        onChange: (event) => onChange(event.target.value),
+      })
+      const lbTextarea = (value, onChange, placeholder) => h('textarea', {
+        className: 'dshqq-input', rows: 4, value: value ?? '', placeholder: placeholder ?? '',
+        style: { minHeight: '84px', resize: 'vertical', fontFamily: 'ui-monospace, monospace' },
         onChange: (event) => onChange(event.target.value),
       })
       const lbCheck = (label, checked, onChange) => h('label', { className: 'dshqq-check' },
@@ -525,25 +543,19 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dshqq-hint' }, t('llbotHint')),
           lb === null ? h('p', { className: 'dshqq-empty' }, t('busy')) : h(React.Fragment, null,
             lbCheck(t('llbotEnabled'), lb.enabled === true, (v) => setLb({ enabled: v })),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotApi')), lbInput(lb.apiBase, (v) => setLb({ apiBase: v }), 'http://127.0.0.1:3000')),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotWs')), lbInput(lb.wsUrl, (v) => setLb({ wsUrl: v }), 'ws://127.0.0.1:3001')),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotToken')), lbInput(llbotToken, setLlbBotToken, llbot?.tokenConfigured === true ? t('llbotTokenPlaceholder') : t('llbotTokenPlaceholder'), 'password')),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroups')), lbInput(lbText.groups, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groups: v })), '123456789 或 *')),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotUsers')), lbInput(lbText.users, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), users: v })), '10001, 10002 或留空')),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotTriggers')), h('div', { className: 'dshqq-checks' },
-              lbCheck(t('llbotOnMention'), lb.triggers?.onMention === true, (v) => setLbTrigger({ onMention: v })),
-              lbCheck(t('llbotOnReply'), lb.triggers?.onReply === true, (v) => setLbTrigger({ onReply: v })),
-              lbCheck(t('llbotOnKeyword'), lb.triggers?.onKeyword === true, (v) => setLbTrigger({ onKeyword: v })),
-              lbCheck(t('llbotOnAll'), lb.triggers?.onAll === true, (v) => setLbTrigger({ onAll: v })))),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotKeywords')), lbInput(lbText.keywords, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), keywords: v })), '在吗, 帮我看看')),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotApi')), lbInput(lb.apiBase, (v) => setLb({ apiBase: v }), t('llbotApiPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotWs')), lbInput(lb.wsUrl, (v) => setLb({ wsUrl: v }), t('llbotWsPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotToken')), lbInput(llbotToken, setLlbBotToken, t('llbotTokenPlaceholder'), 'password')),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroups')), lbInput(lbText.groups, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groups: v })), t('llbotGroupsPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotUsers')), lbInput(lbText.users, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), users: v })), t('llbotUsersPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotMsgTypes')), h('div', { className: 'dshqq-checks' },
-              ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'].map((type) => lbCheck(type,
-                (lb.triggers?.messageTypes ?? []).includes(type),
+              LLBOT_MESSAGE_TYPES.map((type) => lbCheck(type,
+                (lb.messageTypes ?? []).includes(type),
                 (checked) => {
-                  const current = lb.triggers?.messageTypes ?? []
-                  setLbTrigger({ messageTypes: checked ? [...new Set([...current, type])] : current.filter((entry) => entry !== type) })
+                  const current = lb.messageTypes ?? []
+                  setLb({ messageTypes: checked ? [...new Set([...current, type])] : current.filter((entry) => entry !== type) })
                 })))),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotCooldown')), lbInput(lb.triggers?.cooldownMs, (v) => setLbTrigger({ cooldownMs: Number(v) || 0 }), '2000', 'number')),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroupMap')), lbTextarea(lbText.groupMap, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groupMap: v })), t('llbotGroupMapPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextLimit')), lbInput(lb.context?.limit, (v) => setLbContext({ limit: Number(v) || 30 }), '30', 'number')),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextChars')), lbInput(lb.context?.maxChars, (v) => setLbContext({ maxChars: Number(v) || 12000 }), '12000', 'number')),
             h('div', { className: 'dshqq-actions' },
@@ -553,13 +565,21 @@ window.__ModuleLoader__.load({
                   ...lb,
                   groups: splitList(lbText.groups),
                   users: splitList(lbText.users),
-                  triggers: { ...(lb.triggers ?? {}), keywords: splitList(lbText.keywords) },
+                  messageTypes: lb.messageTypes ?? [],
+                  groupMap: parseGroupMap(lbText.groupMap),
                 }
                 const response = await call('setLlbotSettings', { settings: payload, accessToken: llbotToken })
                 if (response !== null) {
                   setLlbBotToken('')
                   const next = response.result?.settings ?? response.status?.llbot?.settings
-                  if (next) setLlbBotForm(next)
+                  if (next) {
+                    setLlbBotForm(next)
+                    setLlbBotText({
+                      groups: (next.groups ?? []).join(', '),
+                      users: (next.users ?? []).join(', '),
+                      groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
+                    })
+                  }
                   const warning = response.result?.warning
                   if (typeof warning === 'string' && warning.length > 0) setNotice({ kind: 'error', text: warning })
                   else setNotice({ kind: 'info', text: t('llbotSaved') })
@@ -569,8 +589,9 @@ window.__ModuleLoader__.load({
             row(t('llbotStatusTitle'), `${llbot?.running === true ? t('llbotRunning') : t('llbotStopped')}${llbot?.enabled === true ? '' : ' / ' + t('llbotDisabledHint')}`),
             row(t('llbotSelfId'), llbot?.selfId ?? '—'),
             row(t('llbotTokenState'), llbot?.tokenConfigured === true ? t('configured') : t('notConfigured')),
-            row(t('llbotStats'), `${llbot?.stats?.archived ?? 0} / ${llbot?.stats?.triggered ?? 0} / ${llbot?.stats?.skipped ?? 0}`),
-            llbot?.lastEvent ? row(t('llbotLastEvent'), `${llbot.lastEvent.groupId}:${llbot.lastEvent.messageId} ${llbot.lastEvent.trigger ? '✓ ' + llbot.lastEvent.reason : '— ' + llbot.lastEvent.reason} ${llbot.lastEvent.preview ?? ''}`) : null,
+            row(t('llbotStats'), `${llbot?.stats?.archived ?? 0} / ${llbot?.stats?.skipped ?? 0}`),
+            llbot?.lastEvent ? row(t('llbotLastEvent'), `${llbot.lastEvent.groupId}:${llbot.lastEvent.messageId} ${llbot.lastEvent.preview ?? ''}`) : null,
+            llbot?.lastContext ? row(t('llbotLastContext'), fill(t('llbotContextSummary'), { groupId: llbot.lastContext.groupId, messages: llbot.lastContext.messages, chars: llbot.lastContext.chars })) : null,
             llbot?.lastError ? row(t('lastError'), llbot.lastError) : null,
             llbot?.dataDir ? row(t('llbotDataDir'), llbot.dataDir) : null))
       )
