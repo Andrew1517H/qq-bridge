@@ -26,7 +26,7 @@
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 15 个 node:test 用例
+npm test            # 构建 + 17 个 node:test 用例
 npm run update-check                 # 可读报告
 npm run update-check -- --json       # JSON 输出
 npm run update-check -- --repo owner/name --branch main --current 0.11.0 --commit <sha>
@@ -77,6 +77,9 @@ DSH 插件部分仍使用 QQ 官方机器人 API v2，与 LLBot 适配器相互�
 - CD 是显式、拉取式的：在部署主机执行 `bash scripts/deploy-plugin.sh`（`PULL=1` 会先拉 `main`）。脚本会跑测试、备份、替换部署插件目录（保持 profile 的包身份）并重启 DSH 服务，失败自动回滚。流程与环境变量见 [AGENTS.md](AGENTS.md)。
 - 不发布 npm；通过 git 或锁定提交来依赖。
 
+## LLBot 接入（等 QQ 授权后）
+
+协议细节与分阶段计划见 [docs/llbot-integration.md](docs/llbot-integration.md)。登录后先配 LLBot 的 OneBot 11 插件：本机回环 HTTP `127.0.0.1:3000` + 正向 WS `127.0.0.1:3001`，同一个 token；然后 `LLBOT_API_BASE=... LLBOT_WS_URL=... LLBOT_ACCESS_TOKEN=... npm run llbot:probe -- --group <群号> --wait 30 --count 1` 验证，`npm run llbot:archive` 归档消息和媒体。自动回复接入 DSH 是第二阶段。
 ## 状态与限制
 
 - LLBot 已部署，但专用 QQ 尚未登录；事件归档只在 mock 的 OneBot 事件上验证过，尚未经过真实 QQ 流量。

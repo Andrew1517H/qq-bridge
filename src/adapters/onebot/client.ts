@@ -2,6 +2,21 @@ import type { OneBotActionResponse, OneBotMessageEvent, OneBotMessageSegment } f
 
 export type EventHandler = (event: OneBotMessageEvent) => void | Promise<void>
 
+/**
+ * LLBot's forward WebSocket only accepts the access token via the Authorization header
+ * or the `access_token` query parameter. Node's global WebSocket cannot send custom
+ * headers, so the token is appended as a query parameter (never logged).
+ */
+export function buildWebSocketUrl(wsUrl: string, accessToken?: string): string {
+  if (!accessToken) return wsUrl
+  const hashIndex = wsUrl.indexOf('#')
+  const base = hashIndex >= 0 ? wsUrl.slice(0, hashIndex) : wsUrl
+  const hash = hashIndex >= 0 ? wsUrl.slice(hashIndex) : ''
+  if (/[?&]access_token=/.test(base)) return wsUrl
+  const sep = base.includes('?') ? '&' : '?'
+  return `${base}${sep}access_token=${encodeURIComponent(accessToken)}${hash}`
+}
+
 export interface OneBotClientOptions {
   /** HTTP API base, e.g. http://127.0.0.1:3000 */
   apiBase: string
@@ -123,16 +138,12 @@ export class OneBotClient {
     if (this.stopped) return
     let socket: WebSocket
     try {
-      socket = new WebSocket(this.wsUrl!, { headers: this.authHeaders() } as any)
+      socket = new WebSocket(buildWebSocketUrl(this.wsUrl!, this.token))
     } catch {
       this.scheduleReconnect()
       return
     }
     this.socket = socket
-    socket.addEventListener('open', () => {
-      const auth = { action: 'auth', params: { token: this.token ?? '' } }
-      if (this.token) { try { socket.send(JSON.stringify(auth)) } catch { /* ignore */ } }
-    })
     socket.addEventListener('message', (evt: MessageEvent) => {
       try {
         const text = typeof evt.data === 'string' ? evt.data : String(evt.data)

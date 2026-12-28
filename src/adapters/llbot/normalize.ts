@@ -77,7 +77,7 @@ export function normalizeSegment(raw: OneBotMessageSegment): MessageSegment {
  * Returns null for non-group or malformed events.
  */
 export function normalizeGroupMessage(event: OneBotMessageEvent): NormalizedGroupMessage | null {
-  if (!event || event.post_type !== 'message') return null
+  if (!event || (event.post_type !== 'message' && event.post_type !== 'message_sent')) return null
   if (event.message_type !== 'group') return null
   const groupId = str(event.group_id)
   const messageId = str(event.message_id)

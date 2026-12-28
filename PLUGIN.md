@@ -27,7 +27,7 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 | `src/plugin/index.ts` | Plugin entry, Config, `/qq` command and settings API |
 | `src/plugin/client.ts` | DSH settings page client (React, `window.__ModuleLoader__`) |
 
-Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (15 cases). The legacy plugin's original offline/e2e scripts were not migrated; only build and core/adapter tests are exercised.
+Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (17 cases). The legacy plugin's original offline/e2e scripts were not migrated; only build and core/adapter tests are exercised.
 
 ## Configuration
 

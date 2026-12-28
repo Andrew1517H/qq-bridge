@@ -26,7 +26,7 @@ A TypeScript toolkit that records, stitches and sends QQ group chats: LLBot (Luc
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 15 node:test cases
+npm test            # build + 17 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # machine-readable JSON
 npm run update-check -- --repo owner/name --branch main --current 0.11.0 --commit <sha>
@@ -79,6 +79,9 @@ The DSH plugin portion still talks to the QQ Official Bot API v2 and is independ
 - CD is explicit and pull-based: on the deployment host run `bash scripts/deploy-plugin.sh` (env `PULL=1` pulls `main` first). It tests, backs up, swaps the deployed plugin directory (preserving the profile's package identity) and restarts the DSH service, rolling back on failure. See [AGENTS.md](AGENTS.md) for the workflow and environment variables.
 - No npm publish; install from git or pin a commit.
 
+## LLBot setup (after QQ authorization)
+
+See [docs/llbot-integration.md](docs/llbot-integration.md) for the verified OneBot 11 listener/auth/media facts and phased plan. Quick start once LLBot is logged in: configure loopback HTTP `127.0.0.1:3000` + forward WS `127.0.0.1:3001` with the same token, then `LLBOT_API_BASE=... LLBOT_WS_URL=... LLBOT_ACCESS_TOKEN=... npm run llbot:probe -- --group <id> --wait 30 --count 1` and `npm run llbot:archive` to persist messages/media. DSH auto-reply wiring is phase 2.
 ## Status and limits
 
 - LLBot is deployed but the dedicated QQ account is not yet logged in; event ingestion has only been verified against mocked OneBot events, not live QQ traffic.
