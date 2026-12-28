@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "QQ 接入",
-    "description": "把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应一个独立工作区与一个权限档（owner / guest / readonly），互不共享项目记忆与文件；回复走机器人 API 发回去，带配对码与白名单。"
+    "description": "把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应独立工作区与权限档（owner / guest / readonly）；可用只收不发的 LLBot 归档群消息，官方机器人被 @ 时按群映射拼上下文后经机器人 API 回复。"
   }
 }

@@ -13,7 +13,8 @@
 - **投递**：长回复按段落/换行切段（≤4000 字符）补发；markdown 可用，被平台拒绝时自动降级纯文本；长回合支持流式分段发送，新消息进来时可打断上一轮。
 - **入站图片**：图片附件下载后转成 DSH 持久图片进入上下文；纯图片消息也会被处理，非图片附件只留文字提示。
 - **出站图片**：模型在回复里独占一行写 `[[img: 相对路径]]`（也认 `image` / `图片`），桥接会把标记剥掉，将工作区内的本地文件分片上传并以富媒体消息发到 QQ，一条回复最多 5 个文件。
-- **可观测**：设置页与 `GET /api/qq-bridge` 可看连接状态、收发计数、上一轮耗时、回复预览、附件与出站媒体结果。
+- **LLBot 只收归档**：LLBot（NTQQ / OneBot 11）只负责接收并归档群消息/媒体（SQLite + 按 SHA-256 存储的媒体），从不发消息，也不自行触发 DSH 回合。官方 QQ 机器人被 @ 时，插件按「官方群 openid → LLBot 群号」映射读取最近归档，拼进当前问题上文，再由官方机器人 API 回复。
+- **可观测**：设置页与 `GET /api/qq-bridge` 可看连接状态、收发计数、LLBot 归档/跳过/最近注入上下文、上一轮耗时、回复预览、附件与出站媒体结果。
 
 ## 插件源码结构
 
@@ -24,6 +25,7 @@
 | `src/plugin/qq-commands.ts` | QQ 侧斜杠命令（含模型与思考档选择） |
 | `src/plugin/tenancy.ts` / `guest-preset.ts` | 每聊天工作区、权限档、访客预设 |
 | `src/plugin/qq-onboard.ts` | 扫码接入流程的纯协议部分 |
+| `src/plugin/llbot-service.ts` | 只收归档服务：LLBot 接收过滤、归档状态、群映射与官方机器人上下文读取（无发送方法） |
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置页 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
@@ -31,7 +33,7 @@
 
 ## 配置要点
 
-凭据推荐走 DSH 凭据服务的 `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET` 引用，不要把明文写进仓库或 profile；主要配置项（工作区路径、权限档、markdown、流式、附件、图片、超时、`interruptOnInbound` 等）的默认值见 `src/plugin/index.ts` 的 `Config` 与 `cordis.patch.yml` 注释。
+凭据推荐走 DSH 凭据服务的 `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET` 引用，LLBot token 走 `LLBOT_ACCESS_TOKEN`；不要把明文写进仓库或 profile。主要配置项（工作区路径、权限档、markdown、流式、附件、图片、超时、`interruptOnInbound`、`llbot.groups/users/messageTypes/groupMap/context`）的默认值见 `src/plugin/index.ts` 的 `Config` 与 `cordis.patch.yml` 注释。设置页的 zh/en 文案集中在 `src/plugin/client.ts` 的 `STRINGS`，渲染代码只引用键。
 
 ## 说明
 

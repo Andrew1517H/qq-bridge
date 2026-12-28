@@ -57,5 +57,16 @@
       #   replyTimeoutMs: 600000      # 等一轮回复的上限（默认 10 分钟；QQ 被动回复窗口 5 分钟由分段补发兜底）
       #   stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 }  # 长回合实时分段发 QQ（r31）
       #   interruptOnInbound: true    # 上一轮还在跑时，新消息先 cancel 旧回合再排队（r31）
+      #   # LLBot 只收归档（从不发送，也不触发 DSH）：官方群被 @ 时按 groupMap 取归档上下文，回复仍走官方机器人。
+      #   llbot:
+      #     enabled: false
+      #     apiBase: http://127.0.0.1:3000
+      #     wsUrl: ws://127.0.0.1:3001
+      #     accessTokenRef: LLBOT_ACCESS_TOKEN
+      #     groups: ['123456789']     # 允许归档的 LLBot 数字群号；空 = 不归档，'*' = 全部
+      #     users: []                 # 可选：只归档这些 QQ 号；空或 '*' = 全部
+      #     messageTypes: [text, image, sticker, record, video, file, forward, other]
+      #     groupMap: 'officialGroupOpenid=123456789'  # 官方群 openid -> LLBot 数字群号，每行一条
+      #     context: { limit: 30, maxChars: 12000, includeMediaPaths: true }
       #   credentialRefs: { appId: QQ_BOT_APP_ID, clientSecret: QQ_BOT_CLIENT_SECRET }
       #   dshHome: C:\Users\tester\.dsh   # 状态文件 <dshHome>/qq-bridge/state.json 的位置（默认 DSH_HOME 或 ~/.dsh）
