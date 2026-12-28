@@ -26,7 +26,7 @@ import { join, resolve } from 'node:path'
 import schema from '@deepseek-ai/schemastery'
 import { QqBridge } from './bridge.js'
 import { resolveTiers } from './tenancy.js'
-import { normalizeLlbotSettings } from './llbot-service.js'
+import { normalizeOneBotSettings } from './llbot-service.js'
 
 /** 仅供单测构造使用的再导出：插件入口是下面的 `apply`，这个类不是入口。 */
 export { QqBridge }
@@ -73,6 +73,49 @@ function defaultDshHome() {
  * 这里除 `appId` / `clientSecret` / `provider` / `model` / `agentPreset` 这几个「不设就等于没设」
  * 的键以外，全部给了默认值。
  */
+const oneBotSettingsSchema = schema.object({
+  enabled: schema.boolean().default(false)
+    .description('启用 OneBot 群归档（OneBot v11，只收不发）：连接归档允许群的消息和媒体；从不发送消息，也不自行触发 DSH 回合。官方 QQ 机器人被 @ 时按群映射读取只读归档上下文并回复。'),
+  apiBase: schema.string().default('http://127.0.0.1:3000')
+    .description('OneBot v11 HTTP 动作地址（默认本机回环 3000）；插件只用它做登录检查，不用来发消息。'),
+  wsUrl: schema.string().default('ws://127.0.0.1:3001')
+    .description('OneBot v11 正向 WebSocket 事件地址（默认本机回环 3001）；token 会以 access_token 查询参数附在 ws URL 上。'),
+  accessTokenRef: schema.string().default('LLBOT_ACCESS_TOKEN')
+    .description('OneBot 群归档 access token 在 DSH 凭据服务里的引用名（默认保留旧名 LLBOT_ACCESS_TOKEN 以兼容已有部署）；页面里填 token 会写入这里指向的凭据，不写进设置文件或仓库。'),
+  dataDir: schema.string().default('')
+    .description('OneBot 群归档目录（SQLite + media）；留空默认 <dshHome>/qq-bridge/onebot（若旧 <dshHome>/qq-bridge/llbot 已存在则继续沿用旧目录与历史归档）。'),
+  groups: schema.array(schema.string()).default([])
+    .description("允许归档的 QQ 群号列表；空数组=不归档任何群，['*']=全部群。也可以写 '123456,789012' 这样的字符串。"),
+  users: schema.array(schema.string()).default([])
+    .description("允许归档的 QQ 号列表；空数组或 ['*']=允许群内所有用户，否则只归档列出的用户。"),
+  ignoreUserIds: schema.array(schema.string()).default([])
+    .description('忽略的发送者 ID 列表（QQ uid / openid / UIN，不是昵称）；通常填官方机器人自己的账号，避免把它的回复再次归档。ignoreSenders 是同一个字段的别名。'),
+  ignoreSenders: schema.array(schema.string()).default([])
+    .description('ignoreUserIds 的兼容别名（数组或逗号/空格分隔字符串）；保存时两者同步。'),
+  triggerWords: schema.array(schema.string()).default([])
+    .description('触发词列表（可选）：剥离 @ 后若正文为空或只由这些触发词构成，则按纯 @ 噪音跳过，不归档、不进上下文。'),
+  ignoreSelf: schema.boolean().default(true)
+    .description('忽略 OneBot 自身消息（self_id 或 post_type=message_sent）；默认开启。'),
+  messageTypes: schema.array(schema.string()).default(['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'])
+    .description('允许归档的内容类型：text / image / sticker / record / video / file / forward / other；face/mface/marketface 归入 sticker，markdown 归入 text，未知富文本归入 other；消息至少包含其中一种才归档。'),
+  groupMap: schema.string().default('')
+    .description('官方群 openid 到 OneBot 数字群号的映射，每行 openid=群号（也接受对象形式）。只有映射到的官方群被 @ 时，才把该群的只读 OneBot 归档作为独立上下文注入。'),
+  context: schema.object({
+    limit: schema.number().default(30).description('注入 DSH 的最近归档消息条数上限。'),
+    maxChars: schema.number().default(12000).description('注入 DSH 的归档上下文文本字符上限（超出从最旧消息截断，保留最新和只读标记）。'),
+    includeMediaPaths: schema.boolean().default(true).description('上下文里是否带已存媒体的本地路径（模型可据路径读取归档媒体）。'),
+  }).default({ limit: 30, maxChars: 12000, includeMediaPaths: true })
+    .description('官方机器人被 @ 时注入的群聊上下文：每条归档消息独立成段、带只读标记，通过 agent.inject 以非 user source 注入；当前请求仍只包含当前用户消息。'),
+  historyLimit: schema.number().default(500).description('导出到该聊天工作区 chat-history/onebot/ 的最近归档条数上限（0 = 不导出）；仅按群映射导出。'),
+  maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
+}).default({
+  enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
+  dataDir: '', groups: [], users: [], ignoreUserIds: [], ignoreSenders: [], triggerWords: [], ignoreSelf: true,
+  messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
+  groupMap: '',
+  context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, historyLimit: 500, maxMediaBytes: 20 * 1024 * 1024,
+}).description('OneBot 群归档（OneBot v11，只收不发）：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取只读上下文；OneBot 从不发消息。设置页可调群/用户/忽略 ID/触发词/消息类型/群映射/上下文。')
+
 export const Config = schema.object({
   enabled: schema.boolean().default(false)
     .description('打开后插件在激活时连上 QQ gateway 并开始收发；关闭时只保留命令与设置页。'),
@@ -163,40 +206,12 @@ export const Config = schema.object({
     .description('出站单个文件的上限（字节）。图片另有平台软限 20MB，超过会被 QQ 降级成文件卡片；这个键拦的是更早一步——超过就不上传、直接报失败。'),
   dshHome: schema.string().default(defaultDshHome())
     .description('DSH 的 home 目录；状态文件落在 <dshHome>/qq-bridge/state.json。默认依次取 config.dshHome → 环境变量 DSH_HOME → ~/.dsh，这是本插件唯一会读的环境变量。'),
-  llbot: schema.object({
-    enabled: schema.boolean().default(false)
-      .description('启用 LLBot（NTQQ / OneBot 11）只收归档：连接 LLBot 归档允许群的消息和媒体；从不发送消息，也不自行触发 DSH 回合。官方 QQ 机器人被 @ 时按群映射读取归档上下文并回复。'),
-    apiBase: schema.string().default('http://127.0.0.1:3000')
-      .description('LLBot OneBot 11 HTTP 动作地址（默认本机回环 3000）；服务器上 LLBot 的 HTTP 适配器监听在同一地址。插件只用它做登录检查，不用来发消息。'),
-    wsUrl: schema.string().default('ws://127.0.0.1:3001')
-      .description('LLBot OneBot 11 正向 WebSocket 事件地址（默认本机回环 3001）；token 会以 access_token 查询参数附在 ws URL 上。'),
-    accessTokenRef: schema.string().default('LLBOT_ACCESS_TOKEN')
-      .description('LLBot access token 在 DSH 凭据服务里的引用名；页面里填 token 会写入这里指向的凭据，不写进设置文件或仓库。'),
-    dataDir: schema.string().default('')
-      .description('LLBot 归档目录（SQLite + media）；留空默认 <dshHome>/qq-bridge/llbot。'),
-    groups: schema.array(schema.string()).default([])
-      .description("允许归档的 QQ 群号列表；空数组=不归档任何群，['*']=全部群。也可以写 '123456,789012' 这样的字符串。"),
-    users: schema.array(schema.string()).default([])
-      .description("允许归档的 QQ 号列表；空数组或 ['*']=允许群内所有用户，否则只归档列出的用户。"),
-    messageTypes: schema.array(schema.string()).default(['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'])
-      .description('允许归档的内容类型：text / image / sticker / record / video / file / forward / other；消息至少包含其中一种才归档。'),
-    groupMap: schema.string().default('')
-      .description('官方群 openid 到 LLBot 数字群号的映射，每行 openid=群号（也接受对象形式）。只有映射到的官方群被 @ 时，才把该 LLBot 群归档拼进上下文。'),
-    context: schema.object({
-      limit: schema.number().default(30).description('注入 DSH 的最近归档消息条数上限。'),
-      maxChars: schema.number().default(12000).description('注入 DSH 的群上下文文本字符上限（超出从最旧消息截断，保留最新）。'),
-      includeMediaPaths: schema.boolean().default(true).description('上下文里是否带已存媒体的本地路径（模型可据路径读取归档媒体）。'),
-    }).default({ limit: 30, maxChars: 12000, includeMediaPaths: true })
-      .description('官方机器人被 @ 时注入的群聊上下文：按时间顺序的归档文本 + 引用快照 + 已存媒体清单；当前被 @ 的消息单独附在末尾。'),
-    historyLimit: schema.number().default(500).description('导出到该聊天工作区 chat-history/llbot/ 的最近归档条数上限（0 = 不导出）；仅按群映射导出。'),
-    maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
-  }).default({
-    enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
-    dataDir: '', groups: [], users: [],
-    messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
-    groupMap: '',
-    context: { limit: 30, maxChars: 12000, includeMediaPaths: true }, historyLimit: 500, maxMediaBytes: 20 * 1024 * 1024,
-  }).description('LLBot（LuckyLilliaBot / NTQQ）只收归档：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取上下文；LLBot 从不发消息。设置页可调群/用户/消息类型/群映射/上下文。'),
+  sharedWorkspacePath: schema.string().default('')
+    .description('可选的共享工作区（绝对路径）：perChatWorkspace 下所有已授权聊天可读写这个目录（跨群可见，不是私密内容）；不能与 workspaceRoot 重叠，不能指向 /、dshHome 或包含 dshHome。留空=不启用。'),
+  ignoreSenders: schema.array(schema.string()).default([])
+    .description('顶层忽略发送者 ID 列表（QQ uid / openid / UIN，不是昵称）；与 OneBot 群归档的 ignoreUserIds/ignoreSenders 合并，用于过滤官方机器人自身或噪音账号。'),
+  llbot: oneBotSettingsSchema,
+  onebot: oneBotSettingsSchema,
 })
 
 /**
@@ -271,6 +286,22 @@ export function readConfig(raw) {
   const positive = (value, base) =>
     (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : base)
   const refs = seeded.credentialRefs !== null && typeof seeded.credentialRefs === 'object' ? seeded.credentialRefs : {}
+  // `llbot` 是旧键、`onebot` 是新键：只合并用户实际给出的那一份，避免 schema 默认值盖掉另一边。
+  const rawConfig = config
+  const hasOneBot = rawConfig.onebot !== null && typeof rawConfig.onebot === 'object' && !Array.isArray(rawConfig.onebot)
+  const hasLlb = rawConfig.llbot !== null && typeof rawConfig.llbot === 'object' && !Array.isArray(rawConfig.llbot)
+  const mergedOneBot = hasOneBot && hasLlb
+    ? { ...seeded.llbot, ...seeded.onebot }
+    : hasOneBot ? { ...seeded.onebot } : { ...seeded.llbot }
+  const topLevelIgnore = Array.isArray(rawConfig.ignoreSenders)
+    ? rawConfig.ignoreSenders.map(entry => String(entry ?? '').trim()).filter(entry => entry.length > 0)
+    : (typeof rawConfig.ignoreSenders === 'string' ? rawConfig.ignoreSenders.split(/[\s,，;；]+/u).filter(entry => entry.length > 0) : [])
+  if (topLevelIgnore.length > 0) {
+    const prior = Array.isArray(mergedOneBot.ignoreSenders) ? mergedOneBot.ignoreSenders : []
+    const priorIds = Array.isArray(mergedOneBot.ignoreUserIds) ? mergedOneBot.ignoreUserIds : []
+    mergedOneBot.ignoreSenders = [...prior, ...priorIds, ...topLevelIgnore]
+  }
+  const onebotSettings = normalizeOneBotSettings(mergedOneBot, fallback.llbot)
   return {
     enabled: seeded.enabled === true,
     appId: text(seeded.appId),
@@ -304,6 +335,7 @@ export function readConfig(raw) {
     // 而不是退化成 Host 进程的 cwd——那是 checkout 目录，绝不该成为 QQ 的工作区。
     workspaceRoot: text(seeded.workspaceRoot) ?? text(seeded.workspacePath) ?? fallback.workspacePath,
     workspaceTemplateDir: text(seeded.workspaceTemplateDir) ?? '',
+    sharedWorkspacePath: text(seeded.sharedWorkspacePath) ?? '',
     sessionTurnLimit: (() => {
       const n = Number(seeded.sessionTurnLimit)
       if (!Number.isFinite(n) || n < 0) return 50
@@ -319,7 +351,10 @@ export function readConfig(raw) {
     attachments: seeded.attachments !== false,
     maxImageBytes: positive(seeded.maxImageBytes, fallback.maxImageBytes),
     dshHome: resolve(text(seeded.dshHome) ?? fallback.dshHome),
-    llbot: normalizeLlbotSettings(seeded.llbot, fallback.llbot),
+    ignoreSenders: [...(onebotSettings.ignoreUserIds ?? [])],
+    // `llbot` 与 `onebot` 指向同一个归一化对象（旧配置键继续兼容）。
+    llbot: onebotSettings,
+    onebot: onebotSettings,
   }
 }
 
@@ -347,13 +382,13 @@ export async function apply(ctx, rawConfig) {
   await bridge.refreshCredentialsInfo()
   bridge.observeReplies()
 
-  // LLBot 传输：与官方 QQ 机器人独立；配置或设置页开启时启动。
+  // OneBot 群归档：与官方 QQ 机器人独立；配置或设置页开启时启动（只收不发）。
   if (bridge.llbotSettings?.enabled === true) {
     try {
-      const llbotStarted = await bridge.connectLlbot()
-      if (llbotStarted.ok !== true) report(`LLBot 接入未启动：${llbotStarted.error}`)
+      const onebotStarted = await bridge.connectOneBot()
+      if (onebotStarted.ok !== true) report(`OneBot 群归档未启动：${onebotStarted.error}`)
     } catch (error) {
-      report('LLBot 接入启动失败', error)
+      report('OneBot 群归档启动失败', error)
     }
   }
 
@@ -516,8 +551,9 @@ export async function apply(ctx, rawConfig) {
           const result = await bridge.forgetChat(payload.key)
           return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)
         }
-        case 'setLlbotSettings': {
-          const result = await bridge.setLlbotSettings(payload.settings ?? {}, typeof payload.accessToken === 'string' ? payload.accessToken : '')
+        case 'setLlbotSettings':
+        case 'setOneBotSettings': {
+          const result = await bridge.setOneBotSettings(payload.settings ?? {}, typeof payload.accessToken === 'string' ? payload.accessToken : '')
           return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)
         }
         case 'simulate': {
@@ -592,7 +628,7 @@ export async function apply(ctx, rawConfig) {
 /** 把补充信息拼进 /qq status 的输出，保持主信息可读。 */
 function statusExtras(snapshot) {
   const lines = []
-  lines.push(`工作区模式：${snapshot.perChatWorkspace ? `每聊天一个（根 ${snapshot.workspaceRoot}）` : `共用 ${snapshot.workspacePath}`}；默认权限档 ${snapshot.permissions?.defaultTier ?? 'guest'}`)
+  lines.push(`工作区模式：${snapshot.perChatWorkspace ? `每聊天一个（根 ${snapshot.workspaceRoot}）` : `共用 ${snapshot.workspacePath}`}；默认权限档 ${snapshot.permissions?.defaultTier ?? 'guest'}${snapshot.sharedWorkspacePath ? `；共享工作区 ${snapshot.sharedWorkspacePath}（跨群可见，非私密）` : ''}`)
   if (snapshot.lastTurn !== null && snapshot.lastTurn !== undefined) {
     const turn = snapshot.lastTurn
     lines.push(`上一轮：${new Date(turn.at).toLocaleTimeString()} ${turn.kind}/${turn.userId} ${turn.replied ? '已回复' : '无文本回复'}（${turn.elapsedMs}ms）`)
@@ -611,9 +647,9 @@ function statusExtras(snapshot) {
       lines.push(`上一轮权限档：${turn.tier}（工作区 ${turn.workspace ?? '未知'}）`)
     }
   }
-  if (snapshot.llbot?.enabled === true) {
-    const lb = snapshot.llbot
-    lines.push(`LLBot（只收不发）：${lb.running ? '运行中' : '未运行'}${lb.selfId ? `（QQ ${lb.selfId}）` : ''}；已归档 ${lb.stats?.archived ?? 0}，跳过 ${lb.stats?.skipped ?? 0}${lb.lastError ? `；最近错误：${lb.lastError}` : ''}`)
+  const onebot = snapshot.onebot ?? snapshot.llbot
+  if (onebot?.enabled === true) {
+    lines.push(`OneBot 群归档（只收不发）：${onebot.running ? '运行中' : '未运行'}${onebot.selfId ? `（QQ ${onebot.selfId}）` : ''}；已归档 ${onebot.stats?.archived ?? 0}，跳过 ${onebot.stats?.skipped ?? 0}${onebot.lastError ? `；最近错误：${onebot.lastError}` : ''}`)
   }
   if (snapshot.lastError !== null) lines.push(`最近错误：${snapshot.lastError}`)
   if (snapshot.queueDepth > 0) lines.push(`排队中：${snapshot.queueDepth} 条`)

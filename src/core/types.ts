@@ -43,7 +43,7 @@ export interface MarketFaceSegment extends MediaAttachment {
 export interface RecordSegment extends MediaAttachment { type: 'record'; url?: string; path?: string; duration?: number }
 export interface VideoSegment extends MediaAttachment { type: 'video'; url?: string; path?: string; width?: number; height?: number; duration?: number }
 export interface FileSegment extends MediaAttachment { type: 'file'; name?: string; size?: number; url?: string; path?: string }
-export interface ForwardSegment { type: 'forward'; id?: string; title?: string; summary?: string }
+export interface ForwardSegment { type: 'forward'; id?: string; title?: string; summary?: string; nodes?: string[] }
 export interface MarkdownSegment { type: 'markdown'; content?: string }
 export interface UnknownSegment { type: 'unknown'; rawType?: string; raw?: Record<string, JsonValue> }
 
@@ -108,6 +108,20 @@ export interface GroupContext {
   text: string
   images: GroupContextImage[]
   messages: StoredMessage[]
+  /** One rendered, read-only context entry per archived message (never merged into user text). */
+  entries: GroupContextEntry[]
   omittedCount: number
   truncated: boolean
+}
+
+export interface GroupContextEntry {
+  groupId: string
+  messageId: string
+  seq?: string
+  timestamp: number
+  userId: string
+  senderName?: string
+  types: string[]
+  /** Rendered independent context block (includes the read-only marker and metadata). */
+  text: string
 }

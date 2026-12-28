@@ -15,12 +15,12 @@ interface ProbeOptions {
 
 export function parseProbeArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): ProbeOptions {
   const opts: ProbeOptions = {
-    apiBase: env.LLBOT_API_BASE || 'http://127.0.0.1:3000',
-    wsUrl: env.LLBOT_WS_URL || 'ws://127.0.0.1:3001',
-    accessToken: env.LLBOT_ACCESS_TOKEN || undefined,
-    groupId: env.LLBOT_GROUP_ID || undefined,
-    waitMs: Number(env.LLBOT_PROBE_WAIT_MS || 0),
-    count: Number(env.LLBOT_PROBE_COUNT || 1),
+    apiBase: env.ONEBOT_API_BASE || env.LLBOT_API_BASE || 'http://127.0.0.1:3000',
+    wsUrl: env.ONEBOT_WS_URL || env.LLBOT_WS_URL || 'ws://127.0.0.1:3001',
+    accessToken: env.ONEBOT_ACCESS_TOKEN || env.LLBOT_ACCESS_TOKEN || undefined,
+    groupId: env.ONEBOT_GROUP_ID || env.LLBOT_GROUP_ID || undefined,
+    waitMs: Number(env.ONEBOT_PROBE_WAIT_MS || env.LLBOT_PROBE_WAIT_MS || 0),
+    count: Number(env.ONEBOT_PROBE_COUNT || env.LLBOT_PROBE_COUNT || 1),
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -33,8 +33,8 @@ export function parseProbeArgs(argv: string[], env: NodeJS.ProcessEnv = process.
     else if (arg === '--count') opts.count = Math.max(1, Number(next()))
     else if (arg === '--help' || arg === '-h') {
       process.stdout.write([
-        'Usage: qq-bridge-llbot-probe [--api http://127.0.0.1:3000] [--ws ws://127.0.0.1:3001] [--group <id>] [--wait <seconds>] [--count <n>]',
-        'Env: LLBOT_API_BASE, LLBOT_WS_URL, LLBOT_ACCESS_TOKEN, LLBOT_GROUP_ID, LLBOT_PROBE_WAIT_MS, LLBOT_PROBE_COUNT',
+        'Usage: qq-bridge-onebot-probe (legacy: qq-bridge-llbot-probe) [--api http://127.0.0.1:3000] [--ws ws://127.0.0.1:3001] [--group <id>] [--wait <seconds>] [--count <n>]',
+        'Env: ONEBOT_API_BASE, ONEBOT_WS_URL, ONEBOT_ACCESS_TOKEN, ONEBOT_GROUP_ID, ONEBOT_PROBE_WAIT_MS, ONEBOT_PROBE_COUNT (legacy LLBOT_* names also accepted)',
         'Checks get_login_info via OneBot HTTP, optional group info, and optionally waits for WS group message events.',
       ].join('\n') + '\n')
       process.exit(0)

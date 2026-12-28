@@ -2,20 +2,20 @@
 
 [![CI](https://github.com/Andrew1517H/qq-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Andrew1517H/qq-bridge/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-TypeScript toolkit that archives QQ group chats, supplies group context to the official QQ bot, and plugs into DeepSeek Harness (DSH).
+TypeScript toolkit that archives QQ group chats through OneBot v11, supplies read-only group context to the official QQ bot, and plugs into DeepSeek Harness (DSH).
 
-Pipeline: **LLBot (NTQQ / OneBot 11) is receive-only** and archives group messages/media into local SQLite. The **official QQ bot** keeps receiving group @ mentions; the DSH plugin resolves the official group openid to an LLBot group id, prefixes the recent archived transcript to the prompt, and the official bot API sends the reply. LLBot never sends messages and never starts DSH turns.
+Pipeline: a **receive-only OneBot group archive** stores group messages/media in local SQLite. The **official QQ bot** keeps receiving group @ mentions; the DSH plugin maps each official group openid to a OneBot group, injects recent archived messages as separate read-only context entries, and the official bot API sends the reply. The archive never sends messages and never starts DSH turns.
 
 ## Modules
 
 | Path | Role |
 |---|---|
-| `src/core/` | Pure TS core: message/segment types, SQLite archive (`node:sqlite`), SHA-256 content-addressed media store, group context builder, reply chunking, GitHub update check. |
+| `src/core/` | Pure TS core: message/segment types, SQLite archive (`node:sqlite`), SHA-256 content-addressed media store, archive context builder, reply chunking, GitHub update check. |
 | `src/adapters/onebot/` | OneBot 11 read-only HTTP queries and WebSocket event subscription (auto reconnect, optional access token). |
-| `src/adapters/llbot/` | LLBot / NTQQ receiver: normalizes incoming OneBot 11 group events, downloads expiring media immediately, archives them; exposes `buildContext()`. No send API. |
-| `src/plugin/` | DSH plugin (QQ Official Bot API v2): per-chat workspace/permission isolation, slash commands, media; includes the receive-only LLBot archive service and mapped group-context injection. |
-| `src/cli/` | Update check, LLBot readiness probe, standalone archive daemon. |
-| `src/tests/` | `node --test` suites for chunking, normalization, archive/context, media store, update check, LLBot receiver and group-map/context injection. |
+| `src/adapters/llbot/` | OneBot group archive adapter (legacy folder/export names kept): normalizes OneBot 11 events, strips leading bot mentions, downloads expiring media with size/URL safety checks, archives them; exposes `buildContext()`. No send API. |
+| `src/plugin/` | DSH plugin (QQ Official Bot API v2): per-chat workspace/permission isolation, shared workspace boundary, slash commands, media; includes the receive-only OneBot archive service and read-only context injection. |
+| `src/cli/` | Update check, OneBot readiness probe, standalone archive daemon. |
+| `src/tests/` | `node --test` suites for chunking, normalization, archive/context, media safety, update check, reply streaming, context roles, shared workspaces, ignore rules and client build. |
 
 ## Requirements
 
@@ -28,7 +28,7 @@ Pipeline: **LLBot (NTQQ / OneBot 11) is receive-only** and archives group messag
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 23 node:test cases
+npm test            # build + 39 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```
@@ -38,11 +38,11 @@ npm run update-check -- --json       # JSON output
 ## Library usage (receive-only archive)
 
 ```ts
-import { LlbotAdapter } from 'qq-bridge/llbot'
+import { OneBotArchiveAdapter, createOneBotArchiveAdapter } from 'qq-bridge/onebot-archive'
 
-const adapter = new LlbotAdapter({
-  apiBase: 'http://127.0.0.1:3000',   // LLBot OneBot 11 HTTP API (login check)
-  wsUrl: 'ws://127.0.0.1:3001',       // LLBot OneBot 11 WebSocket events
+const adapter = createOneBotArchiveAdapter({
+  apiBase: 'http://127.0.0.1:3000',   // OneBot v11 HTTP API (login check only)
+  wsUrl: 'ws://127.0.0.1:3001',       // OneBot v11 WebSocket events
   accessToken: process.env.ONEBOT_TOKEN,
   dbPath: './data/qq-bridge.sqlite',
   mediaDir: './data/media',
@@ -53,22 +53,24 @@ adapter.start((err) => console.error('ingest failed', err))
 adapter.onNewMessage(async (message) => {
   if (!message) return
   const ctx = adapter.buildContext(message.groupId, { limit: 30, maxChars: 12000 })
-  // ctx.text: chronological transcript with replies/mentions/media paths
+  // ctx.entries: one independent read-only entry per archived message
   // ctx.images: [{ messageId, path, mime, sha256, summary }], all local files
 })
 ```
 
-Data model: `messages` table (unique per group id + message id; carries `seq`, sender, time, text, segment JSON, reply target/snapshot, raw event); `media` table (segment index, type, magic-byte MIME, byte size, dimensions, sha256, local path, status). Files live under `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`; identical content is shared.
+Data model: `messages` table (unique per group id + message id; carries seq, sender, time, text, segment JSON, reply target/snapshot, raw event); `media` table (segment index, type, magic-byte MIME, byte size, dimensions, sha256, local path, status). Files live under `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`; identical content is shared. Legacy `qq-bridge/llbot` export and `LlbotAdapter` names remain available.
 
 ## DSH plugin
 
 See [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md). The compiled entry is `dist/plugin/index.js`; `cordis.patch.yml`, `locale/`, `icon.svg` ship at package root.
 
-LLBot is **receive-only**: in **Settings → QQ 接入 → LLBot 接入（只收不发）**, fill in the OneBot URLs, token, allowed archive groups/users and message types. Then add `official group openid=LLBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, the plugin prefixes the recent LLBot archive for that group to the prompt and still replies through the official bot API.
+The OneBot archive is **receive-only**: in **Settings → QQ 接入 → OneBot 群归档**, fill in OneBot URLs, token, allowed groups/users, ignored sender ids (QQ uid/openid/UIN, never nicknames), trigger words and message types. Add `official group openid=OneBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, each recent archived message is injected as a separate read-only context entry (`agent.inject` with a non-user source kind); the only real user message is the current request. Replies still go through the official bot API.
 
-Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona and knowledge base (e.g. `AGENTS.md`, `frog-lore/`, `kb/`), and get private `people.md`, `records/` and `chat-history/`. For mapped groups, the recent LLBot archive is exported to `chat-history/llbot/group-<id>.md` (controlled by `llbot.historyLimit`); prompts label chat history as read-only reference and the current workspace/request as operable. `sessionTurnLimit` defaults to 50: after 50 completed turns the chat automatically rotates to a new session while old session logs remain searchable via DSH `session_search` (scoped per workspace).
+Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona/knowledge base and get private `people.md`, `records/` and `chat-history/`. Mapped OneBot history is exported to `chat-history/onebot/group-<id>.md` (`llbot.historyLimit`, default 500). Optional `sharedWorkspacePath` adds one cross-group shared directory (explicitly non-private; validated so it never overlaps `workspaceRoot` or `dshHome`). `sessionTurnLimit` defaults to 50: after 50 completed turns the chat rotates to a new session while old session logs remain searchable via `session_search` (scoped per workspace).
 
-Protocol details and the live verification checklist are in [docs/llbot-integration.md](docs/llbot-integration.md). Standalone CLIs: `npm run llbot:probe -- --group <group-id> --wait 30 --count 1`, `npm run llbot:archive`.
+Reply streaming is safe: transient attempt text is never sent before the turn ends, and attempts are never concatenated. Only a confirmed single-attempt, tool-call-free final reply of a turn that already ran `stream.firstDelayMs` may be split into serial segments; everything else is sent once as the final reply.
+
+Protocol details and the live verification checklist are in [docs/onebot-group-archive.md](docs/onebot-group-archive.md). Standalone CLIs: `npm run onebot:probe -- --group <group-id> --wait 30 --count 1`, `npm run onebot:archive` (legacy `llbot:probe`/`llbot:archive` scripts remain).
 
 ## CI/CD
 
@@ -78,8 +80,8 @@ Protocol details and the live verification checklist are in [docs/llbot-integrat
 
 ## Status and limits
 
-- LLBot is deployed, but the dedicated QQ account is not logged in yet; ingestion has only been verified against mocked OneBot events, not live QQ traffic.
-- Legacy plugin JavaScript was moved into `src/plugin/*.ts` with `// @ts-nocheck`; it builds but is not strictly typed. New core/adapters code is strictly typed.
+- The OneBot archive integration has been verified with mocked OneBot events and unit tests; live QQ traffic should still be checked with the checklist in the docs before relying on it.
+- Legacy plugin TypeScript is marked `@ts-nocheck`; new core/adapter code is strictly typed.
 
 ## License
 

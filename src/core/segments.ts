@@ -14,7 +14,22 @@ export interface RenderOptions {
 }
 
 function mediaPath(media: StoredMedia | undefined, include: boolean | undefined): string {
-  return include !== false && media?.path ? ` (${media.path})` : ''
+  if (include === false || !media) return ''
+  if (media.status === 'stored' && media.path) return ` (${media.path})`
+  if (media.status === 'failed') return ` (媒体下载失败: ${media.error || '未知原因'})`
+  if (media.status === 'remote-only') return ' (仅有远程链接，未下载到本地)'
+  return ''
+}
+
+function safePlaceholderText(raw: Record<string, unknown> | undefined): string {
+  if (!raw) return ''
+  for (const key of ['summary', 'title', 'text', 'content', 'name']) {
+    const value = raw[key]
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return ` - ${value.trim().replace(/\s+/g, ' ').slice(0, 80)}`
+    }
+  }
+  return ''
 }
 
 export function renderSegment(seg: MessageSegment, options: RenderOptions = {}): { text: string; isToken: boolean } {
@@ -50,10 +65,18 @@ export function renderSegment(seg: MessageSegment, options: RenderOptions = {}):
     }
     case 'forward': {
       const title = seg.title ? `: ${seg.title}` : ''
-      return { text: `[合并转发${title}]`, isToken: false }
+      const summary = seg.summary ? ` - ${seg.summary}` : ''
+      const count = Array.isArray(seg.nodes) && seg.nodes.length > 0 ? `, ${seg.nodes.length} 条` : ''
+      const nodes = Array.isArray(seg.nodes) && seg.nodes.length > 0
+        ? seg.nodes.map((node) => `\n  > ${String(node).replace(/\s+/g, ' ').slice(0, 120)}`).join('')
+        : ''
+      return { text: `[合并转发${title}${summary}${count}]${nodes}`, isToken: false }
     }
     case 'markdown': return { text: seg.content || '[Markdown]', isToken: false }
-    default: return { text: `[${(seg as { rawType?: string }).rawType || '未知消息'}]`, isToken: false }
+    default: {
+      const rawSeg = seg as { rawType?: string; raw?: Record<string, unknown> }
+      return { text: `[${rawSeg.rawType || '未知消息'}${safePlaceholderText(rawSeg.raw)}]`, isToken: false }
+    }
   }
 }
 
@@ -77,6 +100,33 @@ export function stitchSegments(segments: MessageSegment[] | undefined, options: 
 
 export function segmentsToPlainText(segments: MessageSegment[] | undefined, options: RenderOptions = {}): string {
   return stitchSegments(segments, { ...options, includeReply: options.includeReply ?? false, includeMediaPaths: options.includeMediaPaths ?? false })
+}
+
+/**
+ * Classify the OneBot content types present in a message. Used by archive filters,
+ * context metadata and the archive UI, so every segment (including unknown ones) is accounted for.
+ */
+export function detectContentTypes(segments: MessageSegment[] | undefined): string[] {
+  const types: string[] = []
+  const add = (type: string) => { if (!types.includes(type)) types.push(type) }
+  for (const seg of Array.isArray(segments) ? segments : []) {
+    switch (seg.type) {
+      case 'text': if (String(seg.text ?? '').trim().length > 0) add('text'); break
+      case 'markdown': if (String(seg.content ?? '').trim().length > 0) add('text'); break
+      case 'image': add(seg.subType === 'sticker' || seg.media?.kind === 'sticker' ? 'sticker' : 'image'); break
+      case 'market_face':
+      case 'face': add('sticker'); break
+      case 'record': add('record'); break
+      case 'video': add('video'); break
+      case 'file': add('file'); break
+      case 'forward': add('forward'); break
+      case 'mention':
+      case 'mention_all':
+      case 'reply': break
+      default: add('other')
+    }
+  }
+  return types
 }
 
 export function collectImages(messageId: string, seq: string | undefined, segments: MessageSegment[]): GroupContextImage[] {
