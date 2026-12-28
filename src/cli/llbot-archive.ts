@@ -19,9 +19,9 @@ export function readArchiveConfig(env: NodeJS.ProcessEnv = process.env): Archive
   const groups = (env.QQ_BRIDGE_GROUPS || '').split(',').map((s) => s.trim()).filter(Boolean)
   const maxMb = Number(env.QQ_BRIDGE_MAX_MEDIA_MB || '')
   return {
-    apiBase: env.LLBOT_API_BASE || 'http://127.0.0.1:3000',
-    wsUrl: env.LLBOT_WS_URL || 'ws://127.0.0.1:3001',
-    accessToken: env.LLBOT_ACCESS_TOKEN || undefined,
+    apiBase: env.ONEBOT_API_BASE || env.LLBOT_API_BASE || 'http://127.0.0.1:3000',
+    wsUrl: env.ONEBOT_WS_URL || env.LLBOT_WS_URL || 'ws://127.0.0.1:3001',
+    accessToken: env.ONEBOT_ACCESS_TOKEN || env.LLBOT_ACCESS_TOKEN || undefined,
     dataDir,
     dbPath: env.QQ_BRIDGE_DB_PATH || path.join(dataDir, 'qq-bridge.sqlite'),
     mediaDir: env.QQ_BRIDGE_MEDIA_DIR || path.join(dataDir, 'media'),

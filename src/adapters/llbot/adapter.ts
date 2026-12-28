@@ -21,12 +21,14 @@ export interface LlbotAdapterOptions extends OneBotClientOptions {
   context?: ContextOptions
   /** Optional receive-side filter applied before archiving (for DSH plugin archive filters). */
   ingestFilter?: (message: NormalizedGroupMessage) => boolean
+  /** Optional receive-side transform (e.g. strip @bot mentions) applied before whitelist/filter/archiving. */
+  transformMessage?: (message: NormalizedGroupMessage) => NormalizedGroupMessage | null
 }
 
 export interface IngestResult { inserted: boolean; message: StoredMessage }
 
 /**
- * LLBot (LuckyLilliaBot) NTQQ receive-only adapter: archives incoming OneBot 11 group messages
+ * OneBot v11 receive-only group archive adapter: archives incoming group messages
  * with media and provides group context building. It never sends messages.
  */
 export class LlbotAdapter {
@@ -36,6 +38,7 @@ export class LlbotAdapter {
   readonly context: GroupContextManager
   private readonly whitelist: Set<string>
   private readonly ingestFilter?: (message: NormalizedGroupMessage) => boolean
+  private readonly transformMessage?: (message: NormalizedGroupMessage) => NormalizedGroupMessage | null
   private readonly ingestHandlers = new Set<IngestHandler>()
   private unsubscribe?: () => void
   private started = false
@@ -52,6 +55,7 @@ export class LlbotAdapter {
     this.context = new GroupContextManager(this.archive, options.context)
     this.whitelist = new Set((options.groupWhitelist ?? []).map(String))
     this.ingestFilter = options.ingestFilter
+    this.transformMessage = options.transformMessage
   }
 
   /** Archive a raw OneBot group message event. Non-group events and whitelisted-out groups return null. */
@@ -63,11 +67,17 @@ export class LlbotAdapter {
   }
 
   async ingestMessage(normalized: NormalizedGroupMessage): Promise<IngestResult | null> {
-    if (this.whitelist.size > 0 && !this.whitelist.has(normalized.groupId)) return null
-    if (this.ingestFilter !== undefined && this.ingestFilter(normalized) !== true) return null
-    const existing = this.archive.getMessageById(normalized.groupId, normalized.messageId)
+    let candidate = normalized
+    if (this.transformMessage !== undefined) {
+      const transformed = this.transformMessage(normalized)
+      if (transformed === null) return null
+      candidate = transformed
+    }
+    if (this.whitelist.size > 0 && !this.whitelist.has(candidate.groupId)) return null
+    if (this.ingestFilter !== undefined && this.ingestFilter(candidate) !== true) return null
+    const existing = this.archive.getMessageById(candidate.groupId, candidate.messageId)
     if (existing) return { inserted: false, message: existing }
-    const segments = await Promise.all(normalized.segments.map(async (seg) => {
+    const segments = await Promise.all(candidate.segments.map(async (seg) => {
       if (!isMediaSegment(seg)) return seg
       const kind: MediaKind = seg.type === 'image'
         ? (seg.subType === 'sticker' ? 'sticker' : 'image')
@@ -78,17 +88,26 @@ export class LlbotAdapter {
         fileName: seg.type === 'image' ? (seg.file && !/^https?:/i.test(seg.file) ? seg.file : undefined) : (seg.type === 'file' ? seg.name : undefined),
         width: seg.type === 'image' || seg.type === 'video' ? seg.width : undefined,
         height: seg.type === 'image' || seg.type === 'video' ? seg.height : undefined,
-        sourceUrl: url,
       }
       const starter = url ? await this.media.download(url, metaBase) : { kind, fileName: metaBase.fileName, width: metaBase.width, height: metaBase.height, status: 'remote-only' as const }
-      const media: StoredMedia = { ...starter }
+      const media: StoredMedia = {
+        ...starter,
+        meta: {
+          ...(seg.type === 'image' && seg.subType ? { subType: seg.subType } : {}),
+          ...(seg.type === 'image' && seg.summary ? { summary: seg.summary } : {}),
+          ...(seg.type === 'market_face' && seg.emojiId ? { emojiId: seg.emojiId } : {}),
+          ...(seg.type === 'market_face' && seg.emojiPackageId ? { emojiPackageId: seg.emojiPackageId } : {}),
+          ...(seg.type === 'file' && seg.name ? { name: seg.name } : {}),
+          ...(url ? { remoteUrlRef: 'expiring-onebot-url' } : {}),
+        },
+      }
       return { ...seg, media } as typeof seg
     }))
-    const stored: NormalizedGroupMessage = { ...normalized, segments }
+    const stored: NormalizedGroupMessage = { ...candidate, segments }
     const result = this.archive.insertMessage(stored)
     const message = result.message
     for (const handler of this.ingestHandlers) {
-      try { await handler(result.inserted ? message : null, normalized) } catch { /* isolate handler errors */ }
+      try { await handler(result.inserted ? message : null, candidate) } catch { /* isolate handler errors */ }
     }
     return { inserted: result.inserted, message }
   }
@@ -134,6 +153,13 @@ export class LlbotAdapter {
 export type IngestHandler = (message: StoredMessage | null, source: NormalizedGroupMessage) => void | Promise<void>
 
 export function createLlbotAdapter(options: LlbotAdapterOptions): LlbotAdapter {
+  return new LlbotAdapter(options)
+}
+
+/** Canonical OneBot group archive aliases (the legacy names above stay for compatibility). */
+export const OneBotArchiveAdapter = LlbotAdapter
+export type OneBotArchiveAdapter = LlbotAdapter
+export function createOneBotArchiveAdapter(options: LlbotAdapterOptions): OneBotArchiveAdapter {
   return new LlbotAdapter(options)
 }
 

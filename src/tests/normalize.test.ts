@@ -23,7 +23,7 @@ const baseEvent: any = {
   ],
 }
 
-test('normalizes LLBot group message event', () => {
+test('normalizes legacy OneBot group message event', () => {
   const msg = normalizeGroupMessage(baseEvent)!
   assert.equal(msg.groupId, '123456')
   assert.equal(msg.messageId, '555')

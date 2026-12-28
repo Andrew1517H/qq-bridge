@@ -36,13 +36,31 @@ import {
   HIDDEN_GLOBAL_TOOLS,
   tierForChat,
   workspaceDirFor as deriveWorkspaceDir,
+  resolveSharedWorkspace,
   workspaceReadme,
   workspaceAgentsNote,
   chatHistoryReadme,
   peopleStub,
   recordsStub,
 } from './tenancy.js'
-import { LlbotService, normalizeLlbotSettings, publicLlbotSettings, composeOfficialPrompt } from './llbot-service.js'
+import {
+  OneBotArchiveService,
+  normalizeOneBotSettings,
+  publicOneBotSettings,
+  composeOfficialPrompt,
+} from './llbot-service.js'
+import {
+  createTurnStreamState,
+  observeStreamFrame,
+  observeAssistantMessage,
+  observeTurnStart,
+  observeToolCallEvent,
+  streamFullText,
+  streamingReplyText,
+  segmentationAllowed,
+  splitReplySegments,
+  STREAM_MIN_CHARS,
+} from './reply-stream.js'
 
 /** 配对码字母表（去掉了 0/O/1/I）。 */
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -187,8 +205,9 @@ export class QqBridge {
     this.llbot = null
     this.llbotLastSelfId = null
     this.llbotTokenConfigured = false
-    this.llbotSettings = normalizeLlbotSettings(config.llbot, config.llbot)
-    this.llbotSettingsPath = join(config.dshHome, 'qq-bridge', 'llbot-settings.json')
+    this.llbotSettings = normalizeOneBotSettings(config.onebot ?? config.llbot, config.onebot ?? config.llbot)
+    this.llbotSettingsPath = join(config.dshHome, 'qq-bridge', 'onebot-settings.json')
+    this.legacyLlbotSettingsPath = join(config.dshHome, 'qq-bridge', 'llbot-settings.json')
     this.lastLlbotContext = null
     this.lastWorkspaceHistory = null
     this.queues = new Map()
@@ -215,12 +234,22 @@ export class QqBridge {
     /** 已经报过档位的聊天（聊天键 → 档名）：建会话时应用一次即可，不必每次刷日志。 */
     this.tierNotices = new Map()
     this.simulated = []
+    /** Dedupe archive entries per turn if a context lookup accidentally returns the same message twice. */
+    this.lastInjectedArchiveIds = new Set()
+    this.sharedWorkspaceWarned = null
     /** QQ 侧命令的计数与最后一条（设置页/快照可见，用来判断命令是不是真的没被识别）。 */
     this.commandCount = 0
     this.lastCommand = null
     /** 模型目录的缓存（`/model`、`/think` 共用，见 `qq-commands.js` 的 TTL）。 */
     this.commandCatalog = null
   }
+
+  /** Canonical OneBot archive settings alias. */
+  get onebotSettings() { return this.llbotSettings }
+  set onebotSettings(value) { this.llbotSettings = value }
+  /** Canonical OneBot archive service alias. */
+  get onebot() { return this.llbot }
+  set onebot(value) { this.llbot = value }
 
   /** 从磁盘载入白名单、待批配对码、聊天→会话映射。 */
   async load() {
@@ -237,11 +266,22 @@ export class QqBridge {
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
     }
+    const fallbackSettings = this.config.onebot ?? this.config.llbot
+    let loadedSettings = false
     try {
       const raw = await readFile(this.llbotSettingsPath, 'utf8')
-      this.llbotSettings = normalizeLlbotSettings(JSON.parse(raw), this.config.llbot)
+      this.llbotSettings = normalizeOneBotSettings(JSON.parse(raw), fallbackSettings)
+      loadedSettings = true
     } catch (error) {
-      if (error?.code !== 'ENOENT') this.report('读取 LLBot 设置失败，使用 config 默认值', error)
+      if (error?.code !== 'ENOENT') this.report('读取 OneBot 群归档设置失败，尝试兼容旧设置文件', error)
+    }
+    if (!loadedSettings) {
+      try {
+        const raw = await readFile(this.legacyLlbotSettingsPath, 'utf8')
+        this.llbotSettings = normalizeOneBotSettings(JSON.parse(raw), fallbackSettings)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') this.report('读取旧版群归档设置失败，使用 config 默认值', error)
+      }
     }
   }
 
@@ -552,6 +592,25 @@ export class QqBridge {
     return deriveWorkspaceDir(this.config.workspaceRoot, key)
   }
 
+  /** Validated shared workspace path (null when unset/unsafe); never overlaps a private workspace root. */
+  sharedWorkspaceDir() {
+    const configured = typeof this.config.sharedWorkspacePath === 'string' ? this.config.sharedWorkspacePath.trim() : ''
+    if (configured.length === 0) return null
+    const shared = resolveSharedWorkspace(
+      configured,
+      this.config.perChatWorkspace === true ? this.config.workspaceRoot : null,
+      this.config.dshHome,
+    )
+    if (shared === null) {
+      if (this.sharedWorkspaceWarned !== configured) {
+        this.sharedWorkspaceWarned = configured
+        this.report(`共享工作区路径 ${configured} 不安全或与私有工作区重叠，已忽略（不会把私有工作区开放给其他群）`)
+      }
+      return null
+    }
+    return shared
+  }
+
   /**
    * 这个聊天的租户上下文：工作区目录 + 权限档。
    * @param message - 归一化入站消息。
@@ -561,7 +620,15 @@ export class QqBridge {
     const key = `${message.kind}:${message.chatId}`
     const { tierName, tier, matchedBy } = tierForChat(this.config.permissions, key, message.userId)
     // 会话统一使用插件配置的 agentPreset（不再有访客专用预设）。
-    return { key, dir: this.chatWorkspaceDir(key), tierName, tier, matchedBy, preset: this.config.agentPreset ?? null }
+    return {
+      key,
+      dir: this.chatWorkspaceDir(key),
+      sharedDir: this.sharedWorkspaceDir(),
+      tierName,
+      tier,
+      matchedBy,
+      preset: this.config.agentPreset ?? null,
+    }
   }
 
   /**
@@ -573,6 +640,14 @@ export class QqBridge {
    * @param key - 聊天键。
    */
   async ensureWorkspaceDir(dir, key) {
+    const sharedDir = this.sharedWorkspaceDir()
+    if (sharedDir !== null) {
+      try {
+        await mkdir(sharedDir, { recursive: true })
+      } catch (error) {
+        this.report(`创建共享工作区目录 ${sharedDir} 失败`, error)
+      }
+    }
     if (this.config.perChatWorkspace !== true) return
     try {
       await mkdir(dir, { recursive: true })
@@ -611,7 +686,7 @@ export class QqBridge {
         if (await exists(agentsPath)) existingAgents = await readFile(agentsPath, 'utf8')
         if (!existingAgents.includes('会话、聊天记录与工作区（qq-bridge 自动生成）')) {
           const llbotGroupId = this.llbot?.groupForOfficialChat?.(key) ?? null
-          const note = workspaceAgentsNote(key, dir, llbotGroupId)
+          const note = workspaceAgentsNote(key, dir, llbotGroupId, sharedDir)
           await writeFile(agentsPath, existingAgents.trim().length > 0 ? `${existingAgents.trimEnd()}\n${note}` : `# AGENTS\n${note}`, 'utf8')
         }
         await mkdir(join(dir, '.qq-bridge'), { recursive: true })
@@ -625,9 +700,9 @@ export class QqBridge {
       try { agents = await readFile(agentsPath, 'utf8') } catch { /* generated below */ }
       const genMarker = '## 会话、聊天记录与工作区（qq-bridge 自动生成）'
       const baseAgents = agents.includes(genMarker) ? agents.slice(0, agents.indexOf(genMarker)).trimEnd() : agents.trim()
-      const refreshedAgents = (baseAgents.length > 0 ? `${baseAgents}\n` : '# AGENTS\n') + workspaceAgentsNote(key, dir, llbotGroupId)
+      const refreshedAgents = (baseAgents.length > 0 ? `${baseAgents}\n` : '# AGENTS\n') + workspaceAgentsNote(key, dir, llbotGroupId, sharedDir)
       if (refreshedAgents !== agents) await writeFile(agentsPath, refreshedAgents, 'utf8')
-      await mkdir(join(dir, 'chat-history', 'llbot'), { recursive: true })
+      await mkdir(join(dir, 'chat-history', 'onebot'), { recursive: true })
       const historyReadme = chatHistoryReadme(key, llbotGroupId)
       const historyReadmePath = join(dir, 'chat-history', 'README.md')
       let existingHistoryReadme = ''
@@ -638,7 +713,7 @@ export class QqBridge {
     }
   }
 
-  /** Refresh the mapped LLBot group history snapshot inside this chat's workspace. */
+  /** Refresh the mapped OneBot group history snapshot inside this chat's workspace. */
   async syncChatHistory(chat) {
     if (this.config.perChatWorkspace !== true || this.llbot === null) return
     try {
@@ -945,11 +1020,11 @@ export class QqBridge {
       this.report(`无法给 QQ 聊天 ${chat.key} 应用权限档 ${chat.tierName}：这个环境没有 tools 服务，该会话的工具没有被限制`)
       return
     }
-    agentCtx.effect(() => tools.guard(buildTierGuard(chat.tier, chat.dir)))
+    agentCtx.effect(() => tools.guard(buildTierGuard(chat.tier, chat.dir, chat.sharedDir ?? this.sharedWorkspaceDir())))
     this.hideGlobalTools(agentCtx, tools, chat)
     if (this.tierNotices.get(chat.key) !== chat.tierName) {
       this.tierNotices.set(chat.key, chat.tierName)
-      this.report(`QQ 聊天 ${chat.key} 使用权限档 ${chat.tierName}（${describeTier(chat.tier)}；工作区 ${chat.dir}）`)
+      this.report(`QQ 聊天 ${chat.key} 使用权限档 ${chat.tierName}（${describeTier(chat.tier)}；工作区 ${chat.dir}${chat.sharedDir ? `；共享工作区 ${chat.sharedDir}` : ''}）`)
     }
   }
 
@@ -1103,7 +1178,7 @@ export class QqBridge {
   async runTurn(message) {
     const chatKey = `${message.kind}:${message.chatId}`
     const chat = this.chatContext(message)
-    // 新聊天工作区初始化（模板/人格/只读聊天记录）并同步 LLBot 群归档快照。
+    // 新聊天工作区初始化（模板/人格/只读聊天记录）并同步 OneBot 群归档快照。
     await this.ensureWorkspaceDir(chat.dir, chat.key)
     await this.syncChatHistory(chat)
     const started = Date.now()
@@ -1155,6 +1230,10 @@ export class QqBridge {
       const marked = extractMediaMarkers(outgoing)
       const replyText = marked.text
       const mediaPaths = this.config.images === false ? [] : marked.paths
+      // Safe segmentation: split the exact confirmed text into serial segments (concat === replyText).
+      const replySegments = typeof replyText === 'string' && replyText.length > 0
+        ? (turn.canSegment === true && replyText.length > STREAM_MIN_CHARS ? splitReplySegments(replyText) : [replyText])
+        : []
       this.lastTurn = {
         at: Date.now(),
         sessionId,
@@ -1178,6 +1257,9 @@ export class QqBridge {
         workspace: chat.dir,
         // 记真正要发出去的那份文本，设置页的预览才和 QQ 里看到的一致。
         replyPreview: typeof replyText === 'string' ? replyText.slice(0, 200) : '',
+        // 安全分段结果：segments=本条回复被拆成几条（仅单 attempt/无工具调用/长回复且 stream 开启时 >1）。
+        segmented: replySegments.length > 1,
+        segments: replySegments.length,
         // 入站附件的处理结果（r26）：inbound=QQ 给了几条、images=真进了上下文的、
         // skipped=非图片或格式不支持、failed=下载或持久化失败。全 0 而用户说发了图
         // ⇒ 问题在 QQ 那侧（没下发 attachments），不在桥里。
@@ -1207,26 +1289,27 @@ export class QqBridge {
         }
         await this.save()
       }
-      if (turn.streamed === true) {
-        // 分段已经实时发出去了：整段回复再 deliver 一次就是同一段话发两遍。
-        // 这里只补发换代提示（如果有），正文随最后一条分段已经到了。
-        if (notices.length > 0) await this.deliver(message, notices.join('\n'))
-        return
-      }
       if (typeof turn.reply !== 'string' || turn.reply.length === 0) {
         this.report(turn.settled === 'timeout'
           ? `QQ 会话 ${sessionId} 等回合结束超时、也没有取到文本回复，未发送`
           : `QQ 会话 ${sessionId} 这一轮没有产生文本回复，未发送（turn/end reason=${turn.endReason ?? '未提供'}）`)
         return
       }
-      const result = await this.deliver(message, replyText)
-      if (result?.ok !== true) {
-        this.report('发送回复到 QQ 失败', new Error(String(result?.error ?? 'unknown')))
-      } else {
+      // 发送确认后的最终回复：多 attempt / 工具调用 / 重试 / 快回合 / 关闭分段时只有一个完整段落；
+      // 只有单 attempt、无工具调用、已确认最终回答的长回复才按严格衔接的分段逐条 await 发送。
+      let sendFailed = false
+      for (const segment of replySegments) {
+        if (segment.length === 0) continue
+        const result = await this.deliver(message, segment)
+        if (result?.ok !== true) {
+          sendFailed = true
+          this.report('发送回复到 QQ 失败', new Error(String(result?.error ?? 'unknown')))
+          break
+        }
         this.lastError = null
       }
       if (mediaPaths.length > 0) {
-        // 失败由 deliverMedia 自己上报并补一句人话，这里只把结果记进快照。
+        // 失败由 deliverMedia 自己上报并补一句人话，这里只把结果记进快照；正文分段失败也仍然尝试媒体。
         this.lastTurn.media = await this.deliverMedia(message, chat.dir, mediaPaths)
       }
       return
@@ -1242,37 +1325,75 @@ export class QqBridge {
    * 这样换代重跑就是再调一次它，不会把状态机逻辑复制两份。
    * @param message - 归一化入站消息。
    * @param sessionId - 这一轮跑在哪个会话里。
-   * @returns `{ reply, settled, endReason, streamed }`；`streamed` = 分段已经实时发出去了
-   *   （runTurn 据此跳过整段投递）；处理阶段出错时返回 null（错误已经报告过、也已向用户致歉）。
+   * @returns `{ reply, settled, endReason, attachments, streamed, canSegment, elapsedMs }`；
+   *   `streamed` 恒为 false（不在回合中实时发送未确认的草案）；`canSegment` 表示最终回复可按安全分段发送。
+   *   处理阶段出错时返回 null（错误已经报告过、也已向用户致歉）。
    */
   async runTurnOnce(message, sessionId, chat) {
     try {
       const { agent } = await this.ensureAgent(sessionId, chat ?? this.chatContext(message))
-      // 官方机器人在群里被 @ 时，如果配置了群映射，就把 LLBot 只收归档里的最近群消息拼到当前问题前面。
+      const tenant = chat ?? this.chatContext(message)
+      // 官方机器人在群里被 @ 时，如果配置了群映射，只收归档里的最近群消息会作为单独的只读上下文条目注入。
       let llbotContext = ''
+      let archiveEntries = []
+      let archiveGroupId = null
       if (message.kind === 'group' && this.llbot !== null) {
         const found = this.llbot.contextForOfficialChat(message.chatId)
-        if (found !== null && typeof found.text === 'string' && found.text.length > 0) {
-          llbotContext = found.text
-          this.lastLlbotContext = { at: Date.now(), groupId: found.groupId, messages: found.messages, chars: found.text.length, truncated: found.truncated === true }
+        if (found !== null) {
+          llbotContext = typeof found.text === 'string' ? found.text : ''
+          archiveEntries = Array.isArray(found.entries) ? found.entries : []
+          archiveGroupId = found.groupId ?? null
+          if (llbotContext.length > 0 || archiveEntries.length > 0) {
+            this.lastLlbotContext = {
+              at: Date.now(), groupId: found.groupId, messages: found.messages ?? archiveEntries.length,
+              entries: archiveEntries.length, chars: llbotContext.length, truncated: found.truncated === true,
+            }
+          }
         }
       }
-      const tenant = chat ?? this.chatContext(message)
-      const text = composeOfficialPrompt(llbotContext, message, tenant?.dir ?? '')
+      // 当前用户消息只包含工作区边界与这条请求，绝不混入群聊归档正文。
+      const text = composeOfficialPrompt('', message, tenant?.dir ?? '', tenant?.sharedDir ?? '')
       const { blocks: content, stats } = await this.buildContent(message, text)
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
-      this.streaming.set(sessionId, {
-        turnStart: Date.now(),
-        messages: new Map(),
-        sentLen: 0,
-        firstSent: false,
-        lastSentAt: 0,
-        sending: false,
-        message,
-      })
+      this.streaming.set(sessionId, createTurnStreamState(message))
       // 先挂上「这一轮结束」的等待，再投递：否则很快就结束的回合会被漏掉。
       const settled = this.waitForTurnEnd(sessionId, this.config.replyTimeoutMs)
+      // 归档消息逐条作为独立的下一步上下文注入（source.kind 不是 user），
+      // 当前请求才是唯一 source.kind === 'user' 的用户消息；注入先于 followup 以便 claim 顺序稳定。
+      this.lastInjectedArchiveIds = new Set()
+      if (archiveEntries.length > 0) {
+        if (typeof agent.inject === 'function') {
+          for (const entry of archiveEntries) {
+            if (!entry || typeof entry.text !== 'string' || entry.text.length === 0) continue
+            const entryId = String(entry.messageId ?? '')
+            if (entryId.length > 0 && this.lastInjectedArchiveIds.has(entryId)) continue
+            if (entryId.length > 0) this.lastInjectedArchiveIds.add(entryId)
+            try {
+              agent.inject({
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: entry.text }],
+                source: {
+                  kind: 'qq-group-archive',
+                  form: 'recall',
+                  groupId: entry.groupId ?? archiveGroupId,
+                  messageId: entry.messageId ?? null,
+                  seq: entry.seq ?? null,
+                  timestamp: entry.timestamp ?? null,
+                  senderId: entry.userId ?? null,
+                  senderName: entry.senderName ?? null,
+                  types: Array.isArray(entry.types) ? entry.types : [],
+                },
+              })
+            } catch (error) {
+              this.report('注入只读群归档上下文失败，已跳过该条', error)
+            }
+          }
+        } else {
+          this.report(`当前 DSH 不支持 agent.inject，已跳过 ${archiveEntries.length} 条只读群归档上下文（不会混入用户请求）`)
+        }
+      }
       agent.followup({
         id: randomUUID(),
         role: 'user',
@@ -1283,12 +1404,11 @@ export class QqBridge {
       if (end.settled === 'timeout') {
         this.report(`QQ 会话 ${sessionId} 等回合结束超时，按当前已收到的内容投递`)
       }
-      // 收尾分段：full = 攒下的全文（没发过分段时就是这段回复，交还正常投递路径）；
-      // streamed = 分段已经实时发出去，runTurn 不能再投递整段。
-      const { full, streamed } = this.flushStream(sessionId)
+      // 收尾：只返回确认后的最终文本和是否允许安全分段；不在 flush 里异步发送，避免与 runTurn 重复投递。
+      const { full, canSegment, elapsedMs } = this.flushStream(sessionId)
       const reply = full ?? this.latestReply.get(sessionId)
       this.latestReply.delete(sessionId)
-      return { reply, settled: end.settled, endReason: end.reason?.kind ?? null, attachments: stats, streamed }
+      return { reply, settled: end.settled, endReason: end.reason?.kind ?? null, attachments: stats, streamed: false, canSegment, elapsedMs }
     } catch (error) {
       this.streaming.delete(sessionId)
       this.lastError = error instanceof Error ? error.message : String(error)
@@ -1346,104 +1466,76 @@ export class QqBridge {
   }
 
   /**
-   * 监听两路事件：落库消息兜底，流帧分段（r31）。
-   *
-   * 1. `session/event` 的 `assistant/message`（落库后的完整消息）——照旧喂 `latestReply`，
-   *    这是分段关闭 / 快速回合的兜底来源（行为 = r30 及以前）。
-   * 2. `agent/assistant-stream`（模型吐字时的进程内帧，不落库）——只在本会话有进行中回合
-   *    （`this.streaming` 有记录）时消费：text-delta 按 attempt 累加成当前全文，再按节奏补发。
-   *
-   * 为什么分段必须走流帧而不是落库事件：落库的 `assistant/message` 只在一整个模型调用结束
-   * 时才追加一次，等它就没有「实时」可言了。
+   * Observe durable session events and transient assistant stream frames for the active QQ turn.
+   * Transient frames are only accumulated per attempt in reply-stream.ts: attempts are never concatenated,
+   * and no draft text is sent to QQ before the turn ends.
    */
   observeReplies() {
     this.ctx.on('session/event', (session, event) => {
-      if (event?.type !== 'assistant/message') return
-      const blocks = event.data?.message?.content
-      if (!Array.isArray(blocks)) return
-      const text = blocks
-        .filter(block => block?.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text)
-        .join('\n')
-        .trim()
-      if (text.length > 0) this.latestReply.set(session.id, text)
+      const state = this.streaming.get(session.id)
+      if (event?.type === 'assistant/message') {
+        const blocks = event.data?.message?.content
+        if (Array.isArray(blocks)) {
+          const text = blocks
+            .filter(block => block?.type === 'text' && typeof block.text === 'string')
+            .map(block => block.text)
+            .join('\n')
+            .trim()
+          // Durable fallback from the final assistant message; an empty final message must not fall back to a draft.
+          if (text.length > 0) this.latestReply.set(session.id, text)
+          else this.latestReply.delete(session.id)
+        }
+        if (state !== undefined) observeAssistantMessage(state, event.data)
+        return
+      }
+      if (state === undefined) return
+      if (event?.type === 'turn/start') {
+        observeTurnStart(state, Number(event.data?.turn))
+        return
+      }
+      if (event?.type === 'tool/call') observeToolCallEvent(state)
     })
     this.ctx.on('agent/assistant-stream', (payload) => {
       const sessionId = payload?.agent?.id
       const frame = payload?.frame
-      if (typeof sessionId !== 'string' || frame?.type !== 'chunk') return
+      if (typeof sessionId !== 'string' || frame === null || typeof frame !== 'object') return
       const state = this.streaming.get(sessionId)
       if (state === undefined) return
-      const chunk = frame.chunk
-      if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text.length === 0) return
-      const previous = typeof state.messages.get(frame.attemptId) === 'string' ? state.messages.get(frame.attemptId) : ''
-      state.messages.set(frame.attemptId, previous + chunk.text)
-      this.maybeDeliverStream(sessionId)
+      observeStreamFrame(state, frame)
     })
   }
 
   /**
-   * 回合进行中：把「到目前为止攒下的全文」超出已发长度的增量，补发成一条新 QQ 消息。
-   *
-   * 节奏由 `config.stream` 定：
-   * - 第一条只在回合跑满 `firstDelayMs` 后才发 —— 快回合永远走不到这里，行为与不分段一致；
-   * - 之后相邻两条间隔至少 `minIntervalMs`，模型连续吐字时不会把群里刷爆。
-   * 一次发送在途时新来的增量不排队、不另开一条：它留在 messages 里，随下一次判断补发。
-   * @param sessionId - 目标会话。
+   * Compatibility no-op: transient attempt text is never streamed to QQ before the turn is confirmed.
+   * Safe segmentation happens once at turn end inside runTurn, after the final reply is known.
    */
   maybeDeliverStream(sessionId) {
-    const state = this.streaming.get(sessionId)
-    if (state === undefined || this.config.stream?.enabled !== true) return
-    const now = Date.now()
-    if (state.sending === true) return
-    if (!state.firstSent && now - state.turnStart < this.config.stream.firstDelayMs) return
-    const full = this.streamFullText(state)
-    const delta = full.slice(state.sentLen)
-    if (delta.trim().length < STREAM_MIN_CHARS) return
-    if (state.firstSent && now - (state.lastSentAt ?? 0) < this.config.stream.minIntervalMs) return
-    state.sending = true
-    // sentUpTo 取「发这一瞬间」的全文长度：在途期间新到的增量不算已发，留给下一段。
-    const sentUpTo = full.length
-    this.deliver(state.message, delta.trimEnd())
-      .then(() => {
-        state.sentLen = sentUpTo
-        state.firstSent = true
-        state.lastSentAt = Date.now()
-      })
-      .catch(error => this.report('发送分段回复到 QQ 失败', error))
-      .finally(() => { state.sending = false })
+    return
   }
 
   /**
-   * 回合结束：收尾分段状态。
-   *
-   * - 之前没发过分段（快回合 / 分段关闭）：`full` 就是这段回复的全文，交还正常投递路径；
-   * - 已发过分段：把还没补发的尾巴发掉，返回 `streamed: true`，runTurn 据此跳过整段投递
-   *   （否则同一段话发两遍）。
-   * @param sessionId - 目标会话。
-   * @returns `{ full, streamed }`；拿不到文本时 full 为 null。
+   * Finish stream bookkeeping for a turn and return the confirmed reply plus safe segmentation eligibility.
+   * Sends nothing: runTurn awaits every outgoing segment serially (no in-flight flush race, no duplicates).
+   * @returns `{ full, canSegment, elapsedMs, reason }`; full is null when there is no final text.
    */
   flushStream(sessionId) {
     const state = this.streaming.get(sessionId)
     this.streaming.delete(sessionId)
-    if (state === undefined) return { full: null, streamed: false }
-    const full = this.streamFullText(state).trim()
-    if (state.firstSent === true) {
-      const remainder = full.slice(state.sentLen).trimEnd()
-      if (remainder.length > 0) {
-        void this.deliver(state.message, remainder)
-          .catch(error => this.report('发送分段收尾到 QQ 失败', error))
-      }
-      return { full: full.length > 0 ? full : null, streamed: true }
+    if (state === undefined) return { full: null, canSegment: false, elapsedMs: 0, reason: 'no-state' }
+    const full = streamingReplyText(state).trim()
+    const allowed = segmentationAllowed(state, this.config.stream, Date.now())
+    if (full.length === 0) this.latestReply.delete(sessionId)
+    return {
+      full: full.length > 0 ? full : null,
+      canSegment: allowed.ok && full.length > STREAM_MIN_CHARS,
+      elapsedMs: allowed.elapsedMs,
+      reason: allowed.reason,
     }
-    return { full: full.length > 0 ? full : null, streamed: false }
   }
 
-  /** 把分段状态里所有 attempt 攒下的文本按到达顺序拼成当前全文。 */
+  /** Text accumulated for the latest attempt only (never concatenates attempts). */
   streamFullText(state) {
-    let full = ''
-    for (const text of state.messages.values()) full += text
-    return full
+    return streamFullText(state)
   }
 
   /**
@@ -1506,7 +1598,7 @@ export class QqBridge {
     }
   }
 
-  /** 断开官方机器人与 LLBot 只收归档服务。 */
+  /** 断开官方机器人与 OneBot 群归档服务。 */
   disconnect() {
     const hadOfficial = this.client !== null
     const hadLlbot = this.llbot !== null
@@ -1519,29 +1611,29 @@ export class QqBridge {
     return { ok: true }
   }
 
-  /** 读取 LLBot access token（仅从 DSH 凭据服务 / 环境读取，不落盘到设置文件）。 */
+  /** 读取 OneBot 群归档 access token（仅从 DSH 凭据服务 / 环境读取，不落盘到设置文件）。 */
   async resolveLlbotToken() {
-    const ref = this.llbotSettings?.accessTokenRef || this.config.llbot?.accessTokenRef || 'LLBOT_ACCESS_TOKEN'
+    const ref = this.llbotSettings?.accessTokenRef || (this.config.onebot ?? this.config.llbot)?.accessTokenRef || 'LLBOT_ACCESS_TOKEN'
     const credentials = this.ctx.get('credentials')
     if (credentials !== undefined) {
       try {
         const resolved = await credentials.resolve(ref)
         if (resolved !== undefined && typeof resolved.value === 'string' && resolved.value.length > 0) return resolved.value
       } catch (error) {
-        this.report(`读取 LLBot 凭据 ${ref} 失败`, error)
+        this.report(`读取 OneBot 群归档凭据 ${ref} 失败`, error)
       }
     }
     return undefined
   }
 
-  /** 启动 LLBot 只收归档服务（若已启用且凭据齐全）；可在设置页保存后重复调用。 */
+  /** 启动 OneBot 群归档服务（若已启用且凭据齐全）；可在设置页保存后重复调用。 */
   async connectLlbot() {
     if (this.llbot !== null) return { ok: true }
-    if (this.llbotSettings?.enabled !== true) return { ok: false, error: 'LLBot 未启用' }
+    if (this.llbotSettings?.enabled !== true) return { ok: false, error: 'OneBot 群归档未启用' }
     const token = await this.resolveLlbotToken()
     this.llbotTokenConfigured = Boolean(token)
-    if (!token) return { ok: false, error: `缺少 LLBot access token（凭据名 ${this.llbotSettings.accessTokenRef || 'LLBOT_ACCESS_TOKEN'}）；请到 设置 → QQ 接入 → LLBot 接入 填写，或写进 DSH 凭据服务` }
-    const service = new LlbotService({
+    if (!token) return { ok: false, error: `缺少 OneBot 群归档 access token（凭据名 ${this.llbotSettings.accessTokenRef || 'LLBOT_ACCESS_TOKEN'}）；请到 设置 → QQ 接入 → OneBot 群归档 填写，或写进 DSH 凭据服务` }
+    const service = new OneBotArchiveService({
       settings: this.llbotSettings,
       accessToken: token,
       report: this.report,
@@ -1551,12 +1643,15 @@ export class QqBridge {
     const started = await service.start(this.config.dshHome)
     if (started.ok !== true) {
       this.stopLlbot()
-      this.lastError = started.error || 'LLBot 启动失败'
+      this.lastError = started.error || 'OneBot 群归档启动失败'
       return { ok: false, error: this.lastError }
     }
     if (service.selfId) this.llbotLastSelfId = service.selfId
     return { ok: true }
   }
+
+  /** Alias for {@link connectLlbot}. */
+  async connectOneBot() { return this.connectLlbot() }
 
   stopLlbot() {
     const service = this.llbot
@@ -1567,7 +1662,10 @@ export class QqBridge {
     }
   }
 
-  /** 供设置页 / 快照使用的 LLBot 状态（不含 token）。 */
+  /** Alias for {@link stopLlbot}. */
+  stopOneBot() { this.stopLlbot() }
+
+  /** 供设置页 / 快照使用的 OneBot 群归档状态（不含 token）。 */
   llbotSnapshot() {
     if (this.llbot !== null && this.llbot !== undefined) {
       const snap = this.llbot.snapshot()
@@ -1578,7 +1676,7 @@ export class QqBridge {
       enabled: this.llbotSettings?.enabled === true,
       tokenConfigured: this.llbotTokenConfigured === true,
       selfId: this.llbotLastSelfId,
-      settings: publicLlbotSettings(this.llbotSettings ?? this.config.llbot),
+      settings: publicOneBotSettings(this.llbotSettings ?? this.config.onebot ?? this.config.llbot),
       stats: { seen: 0, archived: 0, skipped: 0 },
       lastError: this.lastError,
       lastEvent: null,
@@ -1588,17 +1686,17 @@ export class QqBridge {
   }
 
   /**
-   * 更新 LLBot 设置（设置页保存）。可同时写入 accessToken 到凭据服务；
-   * 改变会重启 LLBot 只收归档服务，官方 QQ 机器人连接不受影响。
+   * 更新 OneBot 群归档设置（设置页保存）。可同时写入 accessToken 到凭据服务；
+   * 改变会重启 OneBot 群归档服务，官方 QQ 机器人连接不受影响。
    */
   async setLlbotSettings(input, accessToken) {
-    const ref = (this.config.llbot && this.config.llbot.accessTokenRef) || 'LLBOT_ACCESS_TOKEN'
-    const next = normalizeLlbotSettings(input, { ...this.config.llbot, ...this.llbotSettings })
+    const ref = this.llbotSettings?.accessTokenRef || (this.config.onebot ?? this.config.llbot)?.accessTokenRef || 'LLBOT_ACCESS_TOKEN'
+    const next = normalizeOneBotSettings(input, { ...(this.config.onebot ?? this.config.llbot), ...this.llbotSettings })
     next.accessTokenRef = ref
     if (typeof accessToken === 'string' && accessToken.trim().length > 0) {
       const credentials = this.ctx.get('credentials')
       if (credentials === undefined || typeof credentials.set !== 'function') {
-        return { ok: false, error: '这个 profile 没有可用的凭据服务，无法保存 LLBot token' }
+        return { ok: false, error: '这个 profile 没有可用的凭据服务，无法保存 OneBot 群归档 token' }
       }
       try {
         await credentials.set(ref, accessToken.trim())
@@ -1608,7 +1706,10 @@ export class QqBridge {
       }
     }
     try {
-      await writeAtomic(this.llbotSettingsPath, `${JSON.stringify(next, null, 2)}\n`)
+      const serialized = `${JSON.stringify(next, null, 2)}\n`
+      await writeAtomic(this.llbotSettingsPath, serialized)
+      // Mirror to the legacy file so older deployed versions can roll back without losing settings.
+      try { await writeAtomic(this.legacyLlbotSettingsPath, serialized) } catch { /* best effort */ }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
@@ -1617,10 +1718,13 @@ export class QqBridge {
     let warning = null
     if (next.enabled) {
       const started = await this.connectLlbot()
-      if (started.ok !== true) warning = started.error || 'LLBot 启动失败'
+      if (started.ok !== true) warning = started.error || 'OneBot 群归档启动失败'
     }
-    return { ok: true, warning, settings: publicLlbotSettings(next) }
+    return { ok: true, warning, settings: publicOneBotSettings(next) }
   }
+
+  /** Alias for {@link setLlbotSettings}. */
+  async setOneBotSettings(input, accessToken) { return this.setLlbotSettings(input, accessToken) }
 
   /**
    * 刷新「凭据是否已配置」的信息。
@@ -1789,11 +1893,13 @@ export class QqBridge {
       officialRunning: this.client !== null,
       client: this.client === null ? null : this.client.snapshot(),
       llbot: this.llbotSnapshot(),
+      onebot: this.llbotSnapshot(),
       lastError: this.lastError,
       lastTurn: this.lastTurn,
       workspacePath: this.config.workspacePath,
       perChatWorkspace: this.config.perChatWorkspace,
       workspaceRoot: this.config.workspaceRoot,
+      sharedWorkspacePath: this.sharedWorkspaceDir(),
       permissions: {
         defaultTier: this.config.permissions.defaultTier,
         users: this.config.permissions.users,
@@ -1840,6 +1946,7 @@ export class QqBridge {
         path: this.config.workspacePath,
         perChat: this.config.perChatWorkspace,
         root: this.config.workspaceRoot,
+        shared: this.sharedWorkspaceDir(),
         attach: this.config.attachToWorkspace,
         name: this.workspaceName,
         attached: this.attached.size,

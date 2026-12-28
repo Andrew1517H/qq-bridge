@@ -3,7 +3,7 @@ import type { OneBotActionResponse, OneBotMessageEvent } from './types.js'
 export type EventHandler = (event: OneBotMessageEvent) => void | Promise<void>
 
 /**
- * LLBot's forward WebSocket only accepts the access token via the Authorization header
+ * Some OneBot v11 forward WebSocket implementations only accept the access token via the Authorization header
  * or the `access_token` query parameter. Node's global WebSocket cannot send custom
  * headers, so the token is appended as a query parameter (never logged).
  */

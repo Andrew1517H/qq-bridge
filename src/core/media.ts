@@ -41,6 +41,25 @@ export function extensionForMime(mime: string | undefined): string {
   return MIME_EXT[mime.split(';')[0].trim().toLowerCase()] || '.bin'
 }
 
+/** Sanitize an untrusted display file name: never contains separators, control chars, or traversal. */
+export function sanitizeFileName(name: string | undefined): string | undefined {
+  if (typeof name !== 'string') return undefined
+  const base = path.basename(name.replace(/\\/g, '/').split('/').pop() ?? '')
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[<>:"|?*]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120)
+  return cleaned.length > 0 ? cleaned : undefined
+}
+
+function isInsideRoot(rootDir: string, target: string): boolean {
+  const root = path.resolve(rootDir)
+  const value = path.resolve(target)
+  return value === root || value.startsWith(root + path.sep)
+}
+
 async function exists(file: string): Promise<boolean> {
   try { await access(file); return true } catch { return false }
 }
@@ -66,38 +85,89 @@ export class MediaStore {
   }
 
   async storeBytes(bytes: Uint8Array, meta: DownloadMeta & { mime?: string }): Promise<StoredMedia> {
+    const fileName = sanitizeFileName(meta.fileName)
     if (bytes.byteLength > this.maxBytes) {
-      return { kind: meta.kind, fileName: meta.fileName, bytes: bytes.byteLength, status: 'failed', error: `media exceeds maxBytes (${this.maxBytes})` }
+      return { kind: meta.kind, fileName, bytes: bytes.byteLength, status: 'failed', error: `media exceeds maxBytes (${this.maxBytes})` }
     }
     const mime = sniffMime(bytes) || meta.mime || 'application/octet-stream'
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     const dir = path.join(this.rootDir, sha256.slice(0, 2))
     const filePath = path.join(dir, `${sha256}${extensionForMime(mime)}`)
+    if (!isInsideRoot(this.rootDir, filePath)) {
+      return { kind: meta.kind, fileName, bytes: bytes.byteLength, status: 'failed', error: 'resolved media path escapes media root' }
+    }
     await mkdir(dir, { recursive: true })
     if (!(await exists(filePath))) await writeFile(filePath, bytes)
     return {
-      kind: meta.kind, fileName: meta.fileName, mime, bytes: bytes.byteLength,
+      kind: meta.kind, fileName, mime, bytes: bytes.byteLength,
       width: meta.width, height: meta.height, sha256, path: filePath, status: 'stored',
     }
   }
 
   async download(url: string | undefined, meta: DownloadMeta): Promise<StoredMedia> {
+    const fileName = sanitizeFileName(meta.fileName)
     if (!url) {
-      return { kind: meta.kind, fileName: meta.fileName, mime: meta.mime, width: meta.width, height: meta.height, status: 'remote-only' }
+      return { kind: meta.kind, fileName, mime: meta.mime, width: meta.width, height: meta.height, status: 'remote-only' }
     }
+    if (!/^https?:\/\//i.test(String(url))) {
+      // Never treat a local path / file: URL as a downloadable remote file.
+      return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: 'unsupported media URL (only http/https)' }
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error(`download timeout after ${this.timeoutMs}ms`)), this.timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
     try {
-      const res = await this.fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(this.timeoutMs) })
+      const res = await this.fetchImpl(url, { redirect: 'follow', signal: controller.signal })
       if (!res.ok) {
-        return { kind: meta.kind, fileName: meta.fileName, mime: meta.mime, status: 'failed', error: `HTTP ${res.status}` }
+        return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: `HTTP ${res.status}` }
       }
       const lengthHeader = res.headers.get('content-length')
       if (lengthHeader && Number(lengthHeader) > this.maxBytes) {
-        return { kind: meta.kind, fileName: meta.fileName, mime: meta.mime, status: 'failed', error: 'Content-Length exceeds maxBytes' }
+        return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: 'Content-Length exceeds maxBytes' }
       }
-      const buf = new Uint8Array(await res.arrayBuffer())
-      return await this.storeBytes(buf, { ...meta, mime: meta.mime || res.headers.get('content-type') || undefined })
+      let buf: Uint8Array
+      const body = res.body
+      if (body && typeof (body as { getReader?: unknown }).getReader === 'function') {
+        const reader = (body as ReadableStream<Uint8Array>).getReader()
+        const chunks: Uint8Array[] = []
+        let total = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            total += value.byteLength
+            if (total > this.maxBytes) {
+              try { await reader.cancel() } catch { /* ignore */ }
+              return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: `media exceeds maxBytes (${this.maxBytes})` }
+            }
+            chunks.push(new Uint8Array(value))
+          }
+        } finally {
+          try { reader.releaseLock() } catch { /* ignore */ }
+        }
+        buf = new Uint8Array(total)
+        let offset = 0
+        for (const chunk of chunks) {
+          buf.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+      } else {
+        const data = new Uint8Array(await res.arrayBuffer())
+        if (data.byteLength > this.maxBytes) {
+          return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: `media exceeds maxBytes (${this.maxBytes})` }
+        }
+        buf = data
+      }
+      return await this.storeBytes(buf, { ...meta, fileName, mime: meta.mime || res.headers.get('content-type') || undefined })
     } catch (err) {
-      return { kind: meta.kind, fileName: meta.fileName, mime: meta.mime, status: 'failed', error: err instanceof Error ? err.message : String(err) }
+      const aborted = controller.signal.aborted
+      const message = aborted && controller.signal.reason instanceof Error
+        ? controller.signal.reason.message
+        : (err instanceof Error ? err.message : String(err))
+      return { kind: meta.kind, fileName, mime: meta.mime, status: 'failed', error: message }
+    } finally {
+      clearTimeout(timer)
     }
   }
 }

@@ -176,4 +176,21 @@ export class MessageArchive {
       : this.db.prepare('SELECT COUNT(*) AS n FROM messages').get()
     return Number(row?.n ?? 0)
   }
+
+  /** Delete archived messages sent by the given account ids (optional cleanup of ignored senders). */
+  purgeByUserIds(userIds: string[], groupIds?: string[]): number {
+    const ids = userIds.map((id) => String(id)).filter((id) => id.length > 0)
+    if (ids.length === 0) return 0
+    const groups = Array.isArray(groupIds) && groupIds.length > 0 ? groupIds.map((id) => String(id)) : null
+    const whereUser = `user_id IN (${ids.map(() => '?').join(', ')})`
+    const whereGroup = groups === null ? '' : ` AND group_id IN (${groups.map(() => '?').join(', ')})`
+    const info = this.db.prepare(`DELETE FROM messages WHERE ${whereUser}${whereGroup}`).run(...ids, ...(groups ?? []))
+    return Number(info.changes ?? 0)
+  }
+
+  /** Delete one archived message by group + message id. Returns whether a row was removed. */
+  deleteMessage(groupId: string, messageId: string): boolean {
+    const info = this.db.prepare('DELETE FROM messages WHERE group_id = ? AND message_id = ?').run(groupId, messageId)
+    return Number(info.changes ?? 0) > 0
+  }
 }

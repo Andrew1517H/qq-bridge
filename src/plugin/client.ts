@@ -119,9 +119,9 @@ const STRINGS = {
         noDefaultModel: '（默认模型未取到）',
         chatIdPlaceholder: '（留空=用发送者）',
         pendingKindSuffix: '（{kind}）',
-        llbotTitle: 'LLBot 接入（只收不发 · NTQQ / OneBot 11）',
-        llbotHint: 'LLBot 只负责接收并归档群消息与媒体，从不发送消息，也不会自行触发 DSH。官方 QQ 机器人被 @ 时，按「群映射」读取对应 LLBot 群的最近归档并拼进上下文后回复。先在 LLBot 里配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；这里调整归档范围、消息类型、群映射与上下文，保存即时生效。协议与部署见仓库 docs/llbot-integration.md。',
-        llbotEnabled: '启用 LLBot 只收归档（保存后生效）',
+        llbotTitle: 'OneBot 群归档（只收不发 · OneBot v11）',
+        llbotHint: 'OneBot 群归档只负责接收并归档群消息与媒体，从不发送消息，也不会自行触发 DSH。官方 QQ 机器人被 @ 时，按「群映射」读取对应 OneBot 群的最近归档，作为带只读标记的独立上下文注入后回复。先在 OneBot v11 侧配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；这里调整归档范围、忽略 ID、触发词、消息类型、群映射与上下文，保存即时生效。协议与部署见仓库 docs/onebot-group-archive.md。',
+        llbotEnabled: '启用 OneBot 群归档（保存后生效）',
         llbotApi: 'HTTP API 地址（仅登录检查）',
         llbotWs: 'WebSocket 地址（收消息）',
         llbotApiPlaceholder: 'http://127.0.0.1:3000',
@@ -132,14 +132,19 @@ const STRINGS = {
         llbotUsers: '允许归档的用户 QQ（逗号分隔；留空或 * = 群内全部用户）',
         llbotGroupsPlaceholder: '123456789 或 *',
         llbotUsersPlaceholder: '10001, 10002 或留空',
+        llbotIgnoreUsers: '忽略的发送者 ID（逗号分隔；QQ uid / openid / UIN，不是昵称）',
+        llbotIgnoreUsersPlaceholder: '官方机器人 QQ 号，例如 10001',
+        llbotTriggerWords: '触发词（逗号分隔；剥离 @ 后只含触发词的消息会被跳过）',
+        llbotTriggerWordsPlaceholder: '例如 机器人, bot（可留空）',
+        llbotIgnoreSelf: '忽略 OneBot 自身消息（self_id / message_sent）',
         llbotMsgTypes: '允许归档的消息类型（至少包含一种）',
-        llbotGroupMap: '官方群 → LLBot 群映射（每行 openid=群号）',
-        llbotGroupMapPlaceholder: '官方群 openid=LLBot 数字群号（每行一条）',
+        llbotGroupMap: '官方群 → OneBot 群映射（每行 openid=群号）',
+        llbotGroupMapPlaceholder: '官方群 openid=OneBot 数字群号（每行一条）',
         llbotContextLimit: '上下文条数上限',
         llbotContextChars: '上下文字符上限',
-        llbotHistoryLimit: '导出到工作区 chat-history 的最近条数（0=不导出）',
-        llbotSave: '保存 LLBot 设置',
-        llbotStatusTitle: 'LLBot 状态（只收不发）',
+        llbotHistoryLimit: '导出到工作区 chat-history/onebot 的最近条数（0=不导出）',
+        llbotSave: '保存 OneBot 群归档设置',
+        llbotStatusTitle: 'OneBot 群归档状态（只收不发）',
         llbotRunning: '运行中',
         llbotStopped: '未运行',
         llbotTokenState: 'Token',
@@ -148,7 +153,7 @@ const STRINGS = {
         llbotLastEvent: '最近归档',
         llbotLastContext: '最近注入上下文',
         llbotContextSummary: '{groupId} 群 · {messages} 条 · {chars} 字',
-        llbotSaved: 'LLBot 设置已保存',
+        llbotSaved: 'OneBot 群归档设置已保存',
         llbotDataDir: '归档目录',
         llbotDisabledHint: '先勾选启用并填写归档群号（或 *）、token，并在上方填好群映射，再保存。',
       },
@@ -240,9 +245,9 @@ const STRINGS = {
         noDefaultModel: '(no default model resolved)',
         chatIdPlaceholder: '(empty = the sender)',
         pendingKindSuffix: ' ({kind})',
-        llbotTitle: 'LLBot ingest (receive-only · NTQQ / OneBot 11)',
-        llbotHint: 'LLBot only receives and archives group messages and media. It never sends messages and never triggers DSH turns. When the official QQ bot is mentioned, it reads the recent archive for the mapped LLBot group and prefixes it to the prompt before replying. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token in LLBot first. Archive scope, message types, group map and context settings apply on save. See docs/llbot-integration.md.',
-        llbotEnabled: 'Enable LLBot ingest (applies on save)',
+        llbotTitle: 'OneBot group archive (receive-only · OneBot v11)',
+        llbotHint: 'The OneBot group archive only receives and archives group messages and media. It never sends messages and never triggers DSH turns. When the official QQ bot is mentioned, it reads the recent archive for the mapped OneBot group and injects each archived message as a separate read-only context entry before replying. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token on the OneBot v11 side first. Archive scope, ignored ids, trigger words, message types, group map and context settings apply on save. See docs/onebot-group-archive.md.',
+        llbotEnabled: 'Enable OneBot group archive (applies on save)',
         llbotApi: 'HTTP API base (login check only)',
         llbotWs: 'WebSocket URL (incoming events)',
         llbotApiPlaceholder: 'http://127.0.0.1:3000',
@@ -253,14 +258,19 @@ const STRINGS = {
         llbotUsers: 'User QQ ids to archive (comma separated; empty or * = all users in allowed groups)',
         llbotGroupsPlaceholder: '123456789 or *',
         llbotUsersPlaceholder: '10001, 10002 or empty',
+        llbotIgnoreUsers: 'Ignored sender ids (comma separated; QQ uid / openid / UIN, never nicknames)',
+        llbotIgnoreUsersPlaceholder: 'the official bot QQ id, e.g. 10001',
+        llbotTriggerWords: 'Trigger words (comma separated; messages that only contain trigger words after stripping @ are skipped)',
+        llbotTriggerWordsPlaceholder: 'e.g. bot, archive (optional)',
+        llbotIgnoreSelf: 'Ignore the OneBot account\'s own messages (self_id / message_sent)',
         llbotMsgTypes: 'Message types to archive (at least one must be present)',
-        llbotGroupMap: 'Official group → LLBot group map (one openid=group id per line)',
-        llbotGroupMapPlaceholder: 'official group openid=LLBot numeric group id (one per line)',
+        llbotGroupMap: 'Official group → OneBot group map (one openid=group id per line)',
+        llbotGroupMapPlaceholder: 'official group openid=OneBot numeric group id (one per line)',
         llbotContextLimit: 'Context message limit',
         llbotContextChars: 'Context character limit',
-        llbotHistoryLimit: 'Recent messages exported to workspace chat-history (0 = off)',
-        llbotSave: 'Save LLBot settings',
-        llbotStatusTitle: 'LLBot status (receive-only)',
+        llbotHistoryLimit: 'Recent messages exported to workspace chat-history/onebot (0 = off)',
+        llbotSave: 'Save OneBot archive settings',
+        llbotStatusTitle: 'OneBot group archive status (receive-only)',
         llbotRunning: 'running',
         llbotStopped: 'stopped',
         llbotTokenState: 'Token',
@@ -269,7 +279,7 @@ const STRINGS = {
         llbotLastEvent: 'Last archived',
         llbotLastContext: 'Last injected context',
         llbotContextSummary: '{groupId} group · {messages} messages · {chars} chars',
-        llbotSaved: 'LLBot settings saved',
+        llbotSaved: 'OneBot group archive settings saved',
         llbotDataDir: 'Archive directory',
         llbotDisabledHint: 'Tick enable, fill in archive groups (or *), a token and the group map above, then save.',
       },
@@ -370,7 +380,7 @@ const STRINGS = {
       const status = data?.status ?? null
       const clientState = status?.client?.state ?? 'idle'
       const bindInfo = status?.bind ?? null
-      const llbot = status?.llbot ?? null
+      const llbot = status?.onebot ?? status?.llbot ?? null
       const [llbotForm, setLlbBotForm] = React.useState(null)
       const [llbotText, setLlbBotText] = React.useState(null)
       const [llbotToken, setLlbBotToken] = React.useState('')
@@ -386,6 +396,8 @@ const STRINGS = {
         setLlbBotText({
           groups: (s.groups ?? []).join(', '),
           users: (s.users ?? []).join(', '),
+          ignoreUserIds: (s.ignoreUserIds ?? s.ignoreSenders ?? []).join(', '),
+          triggerWords: (s.triggerWords ?? []).join(', '),
           groupMap: mapText,
         })
       }, [llbot?.settings, llbotForm])
@@ -525,7 +537,7 @@ const STRINGS = {
         return out
       }
       const lb = llbotForm
-      const lbText = llbotText ?? { groups: '', users: '', groupMap: '' }
+      const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', triggerWords: '', groupMap: '' }
       const setLb = (patch) => setLlbBotForm((cur) => ({ ...(cur ?? {}), ...patch }))
       const setLbContext = (patch) => setLb({ context: { ...((lb ?? {}).context ?? {}), ...patch } })
       const lbInput = (value, onChange, placeholder, type) => h('input', {
@@ -550,6 +562,9 @@ const STRINGS = {
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotToken')), lbInput(llbotToken, setLlbBotToken, t('llbotTokenPlaceholder'), 'password')),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroups')), lbInput(lbText.groups, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groups: v })), t('llbotGroupsPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotUsers')), lbInput(lbText.users, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), users: v })), t('llbotUsersPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotIgnoreUsers')), lbInput(lbText.ignoreUserIds, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), ignoreUserIds: v })), t('llbotIgnoreUsersPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotTriggerWords')), lbInput(lbText.triggerWords, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), triggerWords: v })), t('llbotTriggerWordsPlaceholder'))),
+            lbCheck(t('llbotIgnoreSelf'), lb.ignoreSelf !== false, (v) => setLb({ ignoreSelf: v })),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotMsgTypes')), h('div', { className: 'dshqq-checks' },
               LLBOT_MESSAGE_TYPES.map((type) => lbCheck(type,
                 (lb.messageTypes ?? []).includes(type),
@@ -568,18 +583,23 @@ const STRINGS = {
                   ...lb,
                   groups: splitList(lbText.groups),
                   users: splitList(lbText.users),
+                  ignoreUserIds: splitList(lbText.ignoreUserIds),
+                  ignoreSenders: splitList(lbText.ignoreUserIds),
+                  triggerWords: splitList(lbText.triggerWords),
                   messageTypes: lb.messageTypes ?? [],
                   groupMap: parseGroupMap(lbText.groupMap),
                 }
                 const response = await call('setLlbotSettings', { settings: payload, accessToken: llbotToken })
                 if (response !== null) {
                   setLlbBotToken('')
-                  const next = response.result?.settings ?? response.status?.llbot?.settings
+                  const next = response.result?.settings ?? response.status?.onebot?.settings ?? response.status?.llbot?.settings
                   if (next) {
                     setLlbBotForm(next)
                     setLlbBotText({
                       groups: (next.groups ?? []).join(', '),
                       users: (next.users ?? []).join(', '),
+                      ignoreUserIds: (next.ignoreUserIds ?? next.ignoreSenders ?? []).join(', '),
+                      triggerWords: (next.triggerWords ?? []).join(', '),
                       groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
                     })
                   }

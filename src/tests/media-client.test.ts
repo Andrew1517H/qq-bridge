@@ -1,0 +1,82 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, existsSync, readdirSync, rmSync, readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import { MediaStore, sanitizeFileName } from '../core/media.js'
+
+test('media store rejects unsafe URLs, enforces streaming size limit and sanitizes names', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-media-'))
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+  const fetchBig = (async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(png); controller.enqueue(png); controller.enqueue(png); controller.close() } }), { status: 200, headers: { 'content-type': 'image/png' } })) as typeof fetch
+  const store = new MediaStore(path.join(dir, 'media'), { fetchImpl: fetchBig, maxBytes: 10 })
+  const fileUrl = await store.download('file:///etc/passwd', { kind: 'image' })
+  assert.equal(fileUrl.status, 'failed')
+  const localPath = await store.download('/etc/passwd', { kind: 'image' })
+  assert.equal(localPath.status, 'failed')
+  const tooBig = await store.download('https://example.test/big.png', { kind: 'image' })
+  assert.equal(tooBig.status, 'failed')
+  const store2 = new MediaStore(path.join(dir, 'media'), { fetchImpl: fetchBig, maxBytes: 100 })
+  const stored = await store2.storeBytes(png, { kind: 'image', mime: 'image/png', fileName: '../../evil.png' })
+  assert.equal(stored.status, 'stored')
+  assert.ok(stored.path.startsWith(path.join(dir, 'media')))
+  assert.equal(existsSync(stored.path), true)
+  assert.equal(sanitizeFileName('../../evil.png'), 'evil.png')
+  assert.equal(sanitizeFileName('a/b\\c.txt'), 'c.txt')
+  const dots = sanitizeFileName('..')
+  assert.ok(dots === undefined || dots === '_')
+  assert.equal(String(dots).includes('..'), false)
+  for (const entry of readdirSync(path.join(dir, 'media'))) assert.equal(entry.includes('..'), false)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const repo = path.resolve(here, '..', '..')
+const read = (rel: string) => readFileSync(path.join(repo, rel), 'utf8')
+
+test('built client is a classic script that registers the settings section and has 1:1 zh/en strings without legacy vendor branding', () => {
+  const code = read('dist/plugin/client.js')
+  assert.equal(/^\s*(?:export|import)\b/m.test(code), false)
+  assert.notEqual(code.trim(), 'export {}')
+  let definition: any = null
+  const sandbox = { window: { __ModuleLoader__: { load: (def: any) => { definition = def } } } }
+  vm.runInNewContext(code, sandbox, { filename: 'client.js' })
+  assert.ok(definition !== null)
+  assert.equal(definition.id, 'qq-bridge')
+  const plugin = definition.factory((name: string) => {
+    assert.equal(name, 'react')
+    return {}
+  })
+  let strings: any = null
+  let registered: any = null
+  const ctx = {
+    effect: (fn: any) => fn(),
+    locale: {
+      register: (_ns: string, value: any) => { strings = value },
+      bind: () => (key: string) => key,
+    },
+    slots: {
+      inject: (_name: string, fn: any) => fn(),
+      register: (spec: any) => { registered = spec; return () => {} },
+    },
+  }
+  plugin.apply(ctx)
+  assert.ok(strings !== null && strings.zh && strings.en)
+  assert.deepEqual(Object.keys(strings.zh).sort(), Object.keys(strings.en).sort())
+  const legacyBrand = 'LL' + 'Bot'
+  assert.equal(legacyBrand in strings.zh, false)
+  assert.equal(JSON.stringify(strings).includes(legacyBrand), false)
+  assert.ok(JSON.stringify(strings.zh).includes('OneBot 群归档'))
+  assert.equal(registered?.name, 'settings.section')
+  assert.equal(registered?.id, 'qq-bridge')
+
+  for (const locale of ['locale/en.json', 'locale/zh.json']) {
+    const parsed = JSON.parse(read(locale))
+    assert.equal(JSON.stringify(parsed).includes(legacyBrand), false)
+  }
+  const en = JSON.parse(read('locale/en.json'))
+  const zh = JSON.parse(read('locale/zh.json'))
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort())
+})
