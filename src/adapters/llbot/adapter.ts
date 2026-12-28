@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { MessageArchive } from '../../core/archive.js'
 import { GroupContextManager, type ContextOptions } from '../../core/context.js'
 import { MediaStore } from '../../core/media.js'
@@ -147,6 +148,15 @@ export class LlbotAdapter {
     if (options.sticker) data.subType = 1
     if (options.summary) data.summary = options.summary
     message.push({ type: 'image', data })
+    const res = await this.client.sendGroupMsg(groupId, message)
+    return res?.message_id
+  }
+
+  /** Send a local non-image file as a OneBot `file` segment (LLBot resolves file:// locally). */
+  async sendFile(groupId: string, filePath: string, options: { replyTo?: string | number } = {}): Promise<number | string | undefined> {
+    const message: OneBotMessageSegment[] = []
+    if (options.replyTo !== undefined) message.push({ type: 'reply', data: { id: String(options.replyTo) } })
+    message.push({ type: 'file', data: { file: pathToFileURL(path.resolve(filePath)).href, name: path.basename(filePath) } })
     const res = await this.client.sendGroupMsg(groupId, message)
     return res?.message_id
   }

@@ -9,6 +9,8 @@ export interface ContextOptions {
   includeImages?: boolean
   includeMediaPaths?: boolean
   timeZone?: string
+  /** Exclude this message from the window (e.g. the current inbound message shown separately). */
+  excludeMessageId?: string
 }
 
 function formatTime(timestamp: number, timeZone: string): string {
@@ -61,8 +63,17 @@ export class GroupContextManager {
       includeMediaPaths: overrides.includeMediaPaths ?? this.defaults.includeMediaPaths ?? true,
       timeZone: overrides.timeZone ?? this.defaults.timeZone ?? 'Asia/Shanghai',
     }
-    const total = this.archive.count(groupId)
-    const newestFirst = this.archive.getRecent(groupId, Math.max(1, opts.limit))
+    const excludeId = typeof overrides.excludeMessageId === 'string'
+      ? overrides.excludeMessageId
+      : (typeof this.defaults.excludeMessageId === 'string' ? this.defaults.excludeMessageId : undefined)
+    let total = this.archive.count(groupId)
+    let newestFirst = this.archive.getRecent(groupId, Math.max(1, opts.limit) + (excludeId ? 1 : 0))
+    if (excludeId) {
+      const before = newestFirst.length
+      newestFirst = newestFirst.filter((m) => m.messageId !== excludeId)
+      if (newestFirst.length < before) total = Math.max(0, total - 1)
+    }
+    newestFirst = newestFirst.slice(0, Math.max(1, opts.limit))
     const chosenReverse: StoredMessage[] = []
     let used = 0
     let truncated = false

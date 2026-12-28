@@ -38,6 +38,7 @@ import {
   workspaceDirFor as deriveWorkspaceDir,
   workspaceReadme,
 } from './tenancy.js'
+import { LlbotTransport, normalizeLlbotSettings, publicLlbotSettings } from './llbot-transport.js'
 
 /** 配对码字母表（去掉了 0/O/1/I）。 */
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -179,6 +180,11 @@ export class QqBridge {
     this.config = config
     this.report = report
     this.client = null
+    this.llbot = null
+    this.llbotLastSelfId = null
+    this.llbotTokenConfigured = false
+    this.llbotSettings = normalizeLlbotSettings(config.llbot, config.llbot)
+    this.llbotSettingsPath = join(config.dshHome, 'qq-bridge', 'llbot-settings.json')
     this.queues = new Map()
     this.latestReply = new Map()
     /**
@@ -223,6 +229,12 @@ export class QqBridge {
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
+    }
+    try {
+      const raw = await readFile(this.llbotSettingsPath, 'utf8')
+      this.llbotSettings = normalizeLlbotSettings(JSON.parse(raw), this.config.llbot)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this.report('读取 LLBot 设置失败，使用 config 默认值', error)
     }
   }
 
@@ -293,7 +305,7 @@ export class QqBridge {
     const deliversSomething = message.text.trim().length > 0
       || (this.config.attachments === true && attachments.length > 0)
     if (!deliversSomething) return { outcome: 'empty' }
-    if (!this.isAllowed(message.userId)) {
+    if (message.transport !== 'llbot' && !this.isAllowed(message.userId)) {
       if (!this.config.pairing) return { outcome: 'denied' }
       const notice = await this.offerPairing(message)
       if (notice === null) return { outcome: 'pairing-rate-limited' }
@@ -411,6 +423,10 @@ export class QqBridge {
 
   /** 用协议层把文本送到这条消息来的那个聊天。 */
   async deliver(message, text) {
+    if (message.transport === 'llbot') {
+      if (this.llbot === null) return { ok: false, error: 'LLBot 未连接' }
+      return await this.llbot.sendText(message.chatId, text, { replyTo: message.messageId })
+    }
     if (this.client === null) return { ok: false, error: '未连接' }
     return await this.client.send({
       kind: message.kind,
@@ -452,6 +468,7 @@ export class QqBridge {
    * @returns `{ requested, sent, failed, errors }`。
    */
   async deliverMedia(message, dir, paths) {
+    if (message.transport === 'llbot') return await this.deliverMediaLlbot(message, dir, paths)
     const result = { requested: paths.length, sent: 0, failed: 0, errors: [] }
     if (this.client === null) {
       result.failed = paths.length
@@ -496,6 +513,42 @@ export class QqBridge {
       await this.deliver(message, result.sent === 0
         ? '（这张图没发出去，不是不给你看。）'
         : `（还有 ${result.failed} 张没发出去。）`)
+    }
+    return result
+  }
+
+  /** 把本地文件经 LLBot 发出（图片走 image 段，其余走 file 段）。 */
+  async deliverMediaLlbot(message, dir, paths) {
+    const result = { requested: paths.length, sent: 0, failed: 0, errors: [] }
+    if (this.llbot === null) {
+      result.failed = paths.length
+      result.errors.push('LLBot 未连接')
+      return result
+    }
+    const limit = Number(this.config.maxMediaBytes) > 0 ? Number(this.config.maxMediaBytes) : IMAGE_SOFT_LIMIT
+    for (const raw of paths) {
+      try {
+        const resolved = this.resolveMediaPath(dir, raw)
+        if (resolved.error !== undefined) throw new Error(resolved.error)
+        const info = await stat(resolved.path)
+        if (info.isFile() !== true) throw new Error('不是一个文件')
+        const bytes = new Uint8Array(await readFile(resolved.path))
+        const media = mediaTypeFor(bytes)
+        const max = media.fileType === 1 ? Math.max(limit, IMAGE_SOFT_LIMIT) : limit
+        if (bytes.byteLength > max) throw new Error(`${Math.round(bytes.byteLength / 1024 / 1024)}MB，超过上限`)
+        const sent = media.fileType === 1
+          ? await this.llbot.sendImage(message.chatId, resolved.path, { replyTo: message.messageId, summary: basename(resolved.path) })
+          : await this.llbot.sendFile(message.chatId, resolved.path, { replyTo: message.messageId })
+        if (sent.ok !== true) throw new Error(String(sent.error ?? '发送被拒绝'))
+        result.sent += 1
+      } catch (error) {
+        result.failed += 1
+        result.errors.push(`${raw}: ${error instanceof Error ? error.message : String(error)}`)
+        this.report(`LLBot 出站媒体发送失败（${raw}）`, error)
+      }
+    }
+    if (result.failed > 0) {
+      await this.deliver(message, result.sent === 0 ? '（这个文件没发出去。）' : `（还有 ${result.failed} 个没发出去。）`)
     }
     return result
   }
@@ -656,7 +709,7 @@ export class QqBridge {
     if (attachments.length === 0 || this.config.attachments !== true) return { blocks, stats }
     const service = this.ctx.get('attachments')
     const client = this.client
-    if (service === undefined || client === null || typeof client.download !== 'function') return blocks
+    if (service === undefined) return blocks
     const limits = service.imageLimits ?? {}
     const supported = Array.isArray(limits.mediaTypes) && limits.mediaTypes.length > 0
       ? limits.mediaTypes
@@ -667,9 +720,28 @@ export class QqBridge {
     const inputs = []
     const skipped = []
     for (const attachment of attachments.slice(0, maxImages)) {
+      const declared = String(attachment?.content_type ?? attachment?.contentType ?? '').toLowerCase().split(';')[0].trim()
+      const localPath = typeof attachment?.localPath === 'string' ? attachment.localPath : ''
+      // LLBot attachments are already downloaded into the content-addressed archive by the adapter.
+      if (localPath.length > 0) {
+        try {
+          const info = await stat(localPath)
+          if (info.isFile() !== true || info.size > this.config.maxImageBytes) { skipped.push(attachment); stats.skipped += 1; continue }
+          const mediaType = supported.includes(declared)
+            ? declared
+            : declared === 'image/jpg' && supported.includes('image/jpeg') ? 'image/jpeg' : undefined
+          if (mediaType === undefined) { skipped.push(attachment); stats.skipped += 1; continue }
+          const bytes = new Uint8Array(await readFile(localPath))
+          inputs.push({ data: bytes, mediaType, name: String(attachment?.filename ?? '') || undefined })
+        } catch (error) {
+          stats.failed += 1
+          this.report('读取 LLBot 入站图片失败，这一张跳过', error)
+        }
+        continue
+      }
       const url = String(attachment?.url ?? '')
-      const declared = String(attachment?.content_type ?? attachment?.contentType ?? '').toLowerCase()
       if (url.length === 0) continue
+      if (client === null || typeof client.download !== 'function') { skipped.push(attachment); stats.skipped += 1; continue }
       if (!declaredLooksLikeImage(declared) && guessImageMediaType(url, supported) === undefined) {
         skipped.push(attachment)
         stats.skipped += 1
@@ -1155,9 +1227,11 @@ export class QqBridge {
     try {
       const { agent } = await this.ensureAgent(sessionId, chat ?? this.chatContext(message))
       // 群里保留一点来源信息；私聊就是一对一，原文进。
-      const text = message.kind === 'group'
-        ? `【QQ 群消息 · 成员 ${message.userId}】\n${message.text}`
-        : message.text
+      const text = typeof message.promptContext === 'string' && message.promptContext.length > 0
+        ? `${message.promptContext}\n\n【当前 QQ 消息 · 成员 ${message.userId}${message.senderName ? `（${message.senderName}）` : ''}】\n${message.text}`
+        : message.kind === 'group'
+          ? `【QQ 群消息 · 成员 ${message.userId}】\n${message.text}`
+          : message.text
       const { blocks: content, stats } = await this.buildContent(message, text)
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
@@ -1405,12 +1479,121 @@ export class QqBridge {
     }
   }
 
-  /** 断开客户端。 */
+  /** 断开官方机器人与 LLBot 两个传输。 */
   disconnect() {
-    if (this.client === null) return { ok: false, error: '本来就没在运行' }
-    this.client.stop()
-    this.client = null
+    const hadOfficial = this.client !== null
+    const hadLlbot = this.llbot !== null
+    if (!hadOfficial && !hadLlbot) return { ok: false, error: '本来就没在运行' }
+    if (hadOfficial) {
+      try { this.client.stop() } catch { /* ignore */ }
+      this.client = null
+    }
+    if (hadLlbot) this.stopLlbot()
     return { ok: true }
+  }
+
+  /** 读取 LLBot access token（仅从 DSH 凭据服务 / 环境读取，不落盘到设置文件）。 */
+  async resolveLlbotToken() {
+    const ref = this.llbotSettings?.accessTokenRef || this.config.llbot?.accessTokenRef || 'LLBOT_ACCESS_TOKEN'
+    const credentials = this.ctx.get('credentials')
+    if (credentials !== undefined) {
+      try {
+        const resolved = await credentials.resolve(ref)
+        if (resolved !== undefined && typeof resolved.value === 'string' && resolved.value.length > 0) return resolved.value
+      } catch (error) {
+        this.report(`读取 LLBot 凭据 ${ref} 失败`, error)
+      }
+    }
+    return undefined
+  }
+
+  /** 启动 LLBot 传输（若已启用且凭据齐全）；可在设置页保存后重复调用。 */
+  async connectLlbot() {
+    if (this.llbot !== null) return { ok: true }
+    if (this.llbotSettings?.enabled !== true) return { ok: false, error: 'LLBot 未启用' }
+    const token = await this.resolveLlbotToken()
+    this.llbotTokenConfigured = Boolean(token)
+    if (!token) return { ok: false, error: `缺少 LLBot access token（凭据名 ${this.llbotSettings.accessTokenRef || 'LLBOT_ACCESS_TOKEN'}）；请到 设置 → QQ 接入 → LLBot 接入 填写，或写进 DSH 凭据服务` }
+    const transport = new LlbotTransport({
+      settings: this.llbotSettings,
+      accessToken: token,
+      report: this.report,
+      selfId: this.llbotLastSelfId,
+      onInbound: (message) => this.handleInbound(message),
+    })
+    this.llbot = transport
+    const started = await transport.start(this.config.dshHome)
+    if (started.ok !== true) {
+      this.stopLlbot()
+      this.lastError = started.error || 'LLBot 启动失败'
+      return { ok: false, error: this.lastError }
+    }
+    if (transport.selfId) this.llbotLastSelfId = transport.selfId
+    return { ok: true }
+  }
+
+  stopLlbot() {
+    const transport = this.llbot
+    this.llbot = null
+    if (transport !== null && transport !== undefined) {
+      try { if (transport.selfId) this.llbotLastSelfId = transport.selfId } catch { /* ignore */ }
+      try { transport.stop() } catch { /* ignore */ }
+    }
+  }
+
+  /** 供设置页 / 快照使用的 LLBot 状态（不含 token）。 */
+  llbotSnapshot() {
+    if (this.llbot !== null && this.llbot !== undefined) {
+      const snap = this.llbot.snapshot()
+      return { ...snap, enabled: this.llbotSettings.enabled === true, tokenConfigured: this.llbotTokenConfigured === true, dataDir: this.llbot.resolveDataDir(this.config.dshHome) }
+    }
+    return {
+      running: false,
+      enabled: this.llbotSettings?.enabled === true,
+      tokenConfigured: this.llbotTokenConfigured === true,
+      selfId: this.llbotLastSelfId,
+      settings: publicLlbotSettings(this.llbotSettings ?? this.config.llbot),
+      stats: { seen: 0, archived: 0, triggered: 0, skipped: 0, sent: 0 },
+      lastError: this.lastError,
+      lastEvent: null,
+      lastTrigger: null,
+      dataDir: null,
+    }
+  }
+
+  /**
+   * 更新 LLBot 设置（设置页保存）。可同时写入 accessToken 到凭据服务；
+   * 改变会重启 LLBot 传输，官方 QQ 机器人连接不受影响。
+   */
+  async setLlbotSettings(input, accessToken) {
+    const ref = (this.config.llbot && this.config.llbot.accessTokenRef) || 'LLBOT_ACCESS_TOKEN'
+    const next = normalizeLlbotSettings(input, { ...this.config.llbot, ...this.llbotSettings })
+    next.accessTokenRef = ref
+    if (typeof accessToken === 'string' && accessToken.trim().length > 0) {
+      const credentials = this.ctx.get('credentials')
+      if (credentials === undefined || typeof credentials.set !== 'function') {
+        return { ok: false, error: '这个 profile 没有可用的凭据服务，无法保存 LLBot token' }
+      }
+      try {
+        await credentials.set(ref, accessToken.trim())
+        this.llbotTokenConfigured = true
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    try {
+      await writeAtomic(this.llbotSettingsPath, `${JSON.stringify(next, null, 2)}\n`)
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    this.llbotSettings = next
+    this.stopLlbot()
+    let warning = null
+    if (next.enabled) {
+      const started = await this.connectLlbot()
+      if (started.ok !== true) warning = started.error || 'LLBot 启动失败'
+    }
+    return { ok: true, warning, settings: publicLlbotSettings(next) }
   }
 
   /**
@@ -1576,8 +1759,10 @@ export class QqBridge {
     this.prunePending()
     return {
       enabled: this.config.enabled,
-      running: this.client !== null,
+      running: this.client !== null || this.llbot !== null,
+      officialRunning: this.client !== null,
       client: this.client === null ? null : this.client.snapshot(),
+      llbot: this.llbotSnapshot(),
       lastError: this.lastError,
       lastTurn: this.lastTurn,
       workspacePath: this.config.workspacePath,
