@@ -27,7 +27,7 @@
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置页 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
-核心/适配器与构建测试在 `src/tests/`，由 `npm test` 运行（17 项）。旧插件原有的离线/e2e 脚本未迁入；目前只覆盖构建与核心/适配器测试。
+核心/适配器与构建测试在 `src/tests/`，由 `npm test` 运行（22 项）。旧插件原有的离线/e2e 脚本未迁入；目前只覆盖构建与核心/适配器测试。
 
 ## 配置要点
 

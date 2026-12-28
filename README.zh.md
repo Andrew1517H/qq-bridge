@@ -26,7 +26,7 @@
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 17 个 node:test 用例
+npm test            # 构建 + 22 个 node:test 用例
 npm run update-check                 # 可读报告
 npm run update-check -- --json       # JSON 输出
 npm run update-check -- --repo owner/name --branch main --current 0.11.0 --commit <sha>
@@ -79,7 +79,7 @@ DSH 插件部分仍使用 QQ 官方机器人 API v2，与 LLBot 适配器相互�
 
 ## LLBot 接入（等 QQ 授权后）
 
-协议细节与分阶段计划见 [docs/llbot-integration.md](docs/llbot-integration.md)。登录后先配 LLBot 的 OneBot 11 插件：本机回环 HTTP `127.0.0.1:3000` + 正向 WS `127.0.0.1:3001`，同一个 token；然后 `LLBOT_API_BASE=... LLBOT_WS_URL=... LLBOT_ACCESS_TOKEN=... npm run llbot:probe -- --group <群号> --wait 30 --count 1` 验证，`npm run llbot:archive` 归档消息和媒体。自动回复接入 DSH 是第二阶段。
+LLBot 已接进 DSH 插件：在 **设置 → QQ 接入 → LLBot 接入（NTQQ / OneBot 11）** 启用，并在页面里调整允许的群/用户、触发条件（@机器人、回复机器人、关键词、全部）、消息类型、冷却与上下文上限。插件会归档允许群的消息、把拼好的群上下文注入回合，并经 LLBot 发送回复/图片/文件。协议细节、触发语义与上线验证清单见 [docs/llbot-integration.md](docs/llbot-integration.md)。独立 CLI：`npm run llbot:probe -- --group <群号> --wait 30 --count 1`、`npm run llbot:archive`。
 ## 状态与限制
 
 - LLBot 已部署，但专用 QQ 尚未登录；事件归档只在 mock 的 OneBot 事件上验证过，尚未经过真实 QQ 流量。

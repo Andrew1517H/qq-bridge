@@ -72,14 +72,31 @@ The plugin config is `{ connect: [...] }`. Each entry has `type`, `enable`, `nam
 - `src/cli/llbot-probe.ts` and `src/cli/llbot-archive.ts`: readiness probe and archive daemon.
 - `src/tests/`: 17 mocked tests covering normalizer, archive/context/media, stickers, update check, adapter send/ingest flow, WS URL auth and `message_sent` normalization. No live QQ test exists yet.
 
-## Phase 2 — wiring LLBot into DSH sessions (design, not yet implemented)
+## Phase 2 — LLBot inside the DSH plugin (implemented, mocked tests only)
 
-1. **Session model**: one DSH session per QQ group (key `llbot-group-<group_id>`), separate from the existing official-bot `qqbot-*` sessions. Reuse the tenancy rules (owner/guest/readonly, per-chat workspace) so permissions stay the same.
-2. **Trigger policy** (needs product decision): archive every whitelisted group message, but only start a model turn when the bot is `@`-mentioned, a user replies to a bot message, or an owner sends a slash command. Guard against loops by ignoring `message_sent` and bot ids.
-3. **Context**: call `buildContext(groupId, { limit: 30, maxChars: 12000 })`; inject the transcript (with reply quotes, face/mention text, media labels) into the DSH prompt or expose it as a tool. Keep the image list as local paths so DSH vision can read them.
-4. **Outbound**: split model replies with `sendText()` (≤4000 chars per message), convert `[[img: path]]` markers to `sendImage()` (workspace-bound path check), and expose a sticker command that calls `sendSticker()` with local `file://` or captured `mface` metadata.
-5. **Transport**: start `LlbotAdapter` inside the DSH plugin (or as a separate process writing to the shared SQLite file) only when an explicit `llbot` config section is enabled; the official QQ bot path stays untouched when disabled.
-6. **Acceptance gate after login**: probe shows login info and two distinct group events; archive DB has rows with media files; context contains reply quote and image path; a real group mention gets a split reply and a sticker; restart/reconnect works; group isolation holds; no token in logs.
+The plugin now embeds `LlbotTransport` (`src/plugin/llbot-transport.ts`) alongside the official QQ bot transport; both can run at the same time and are independent. UI: **Settings → QQ 接入 → LLBot 接入 (NTQQ / OneBot 11)**.
+
+1. **Archive + sessions**: every message in an allowed group is archived (SQLite under `<dshHome>/qq-bridge/llbot/` by default, or `llbot.dataDir`). A triggered message becomes a normal `QqBridge.handleInbound()` turn for chat key `group:<group_id>` (session `qqbot-group-<group_id>`), so existing per-chat workspace, permission tiers, slash commands, streaming chunks, `[[img: path]]` outbound markers and the chat→session mapping continue to work unchanged. LLBot bypasses the official-bot openid allowlist/pairing; access is controlled by the LLBot group/user/type/trigger rules below.
+2. **Trigger rules** (editable in the UI; saved to `<dshHome>/qq-bridge/llbot-settings.json`, not in the repo):
+   - `groups`: allowed group ids; empty = no group is processed; `['*']` = all groups. Only allowed groups are archived and eligible.
+   - `users`: allowed QQ user ids; empty or `['*']` = all users in allowed groups.
+   - `triggers.onMention` (default on): a direct `@` of the bot's own QQ id (mentioning `@all` or another user does not fire).
+   - `triggers.onReply` (default on): a reply segment whose archived target message was sent by the bot itself (`replySnapshot.userId === selfId`).
+   - `triggers.onKeyword` + `keywords`: case-insensitive substring match in the message text (default off).
+   - `triggers.onAll`: every message passing group/user/type rules fires (default off).
+   - `triggers.messageTypes`: at least one selected content type must be present: `text`, `image`, `sticker` (image with `subType=1` or `mface`), `record`, `video`, `file`, `forward`, `other`. Default `text,image,sticker`.
+   - `triggers.cooldownMs` (default 2000): minimum interval between two triggered turns in the same group.
+   - Messages from the bot's own QQ id are always ignored for triggering (they are still archived if LLBot reports self messages).
+3. **Context**: on a trigger the transport calls `buildContext(groupId, { limit, maxChars, includeMediaPaths, excludeMessageId: currentId })` so the transcript holds only earlier messages, then prepends it to the prompt as `promptContext`; the current message is appended separately with sender id and nickname. The transcript keeps chronological order, reply quotes, mention/face/sticker labels and stored media paths; older messages are dropped first when over budget. Stored images on the current message are passed to the existing attachment pipeline as DSH images (from local archive files, no re-download).
+4. **Outbound**: `deliver()` routes LLBot turns to `LlbotAdapter.sendText()` (chunks up to `llbot.sendChunkLimit`, default 4000, reply segment on the first chunk). `[[img: path]]` markers go through the workspace path check and `LlbotAdapter.sendImage()` for images or `sendFile()` for other files; if a marker fails, the bot appends a short human-readable note as before. The transport stats count sent messages/files.
+5. **Token**: stored only in the DSH credential service under `llbot.accessTokenRef` (default `LLBOT_ACCESS_TOKEN`); the UI token input is write-only and writes via `credentials.set`. The settings JSON holds no token. `LLBOT_ACCESS_TOKEN` can also come from the process environment, which the credential service overlays automatically.
+6. **Lifecycle**: `bridge.connectLlbot()` starts on plugin activation when `llbot.enabled` (from Config or saved UI settings) and is restarted by saving settings in the UI; `bridge.disconnect()` stops both transports. Connection failures are surfaced in the LLBot status block (`lastError`) and in `/qq status`.
+
+### Tests and remaining live checks
+
+- Unit tests (22 total, mocked): normalization, content-type detection, every trigger condition/filter/cooldown, transport→inbound payload with context, archive/context/media, adapter ingest + send flow. `QqBridge` delivery routing and snapshot were smoke-tested with a stub transport; the UI syntax compiles, but no browser/host run of the new settings section exists yet.
+- Must be verified live after LLBot login: full plugin boot with LLBot enabled (DSH host loads the new UI and transport), real `get_login_info`, real group events and self-message reporting, reply id/sequence matching for `onReply`, `file://` outbound images/files and mface stickers, image attachment conversion into DSH, permission tiers on numeric group/user keys, and restart/reconnect behavior.
+- Operator notes: after changing LLBot listeners or token, save in the UI (or restart dsh-qq). Bind both LLBot listeners to `127.0.0.1`; never expose them publicly. If you want a message to fire without a mention (testing), enable `onMention` off + `onKeyword` or temporarily `onAll`.
 
 ## Open questions to verify live
 
