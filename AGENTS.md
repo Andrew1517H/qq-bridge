@@ -3,7 +3,7 @@
 TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) plugin. Core is in `src/core`, adapters in `src/adapters`, the DSH plugin in `src/plugin`; `tsc` emits `dist/`. MIT licensed.
 
 ## Commands
-- `npm ci && npm test` — build + 15 `node:test` cases (Node >= 24 required for `node:sqlite`).
+- `npm ci && npm test` — build + 17 `node:test` cases (Node >= 24 required for `node:sqlite`).
 - `npm run update-check [-- --json]` — compare local package version/git commit with GitHub.
 - `bash scripts/deploy-plugin.sh` — test, stage, back up, swap the deployed plugin directory, restart the DSH service.
 - `atlas state / tree / check` — optional repository inspection; the atlas MCP tools are available in the DSH session when the atlas plugin is installed.

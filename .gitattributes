@@ -1,1 +1,4 @@
 * text=auto eol=lf
+*.ts linguist-language=TypeScript linguist-detectable=true
+*.tsx linguist-language=TypeScript linguist-detectable=true
+dist/** linguist-generated=true linguist-detectable=false

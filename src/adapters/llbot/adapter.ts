@@ -107,7 +107,7 @@ export class LlbotAdapter {
     if (this.started) return
     this.started = true
     this.unsubscribe = this.client.onEvent((event: OneBotMessageEvent) => {
-      if (event.post_type !== 'message' || event.message_type !== 'group') return
+      if ((event.post_type !== 'message' && event.post_type !== 'message_sent') || event.message_type !== 'group') return
       this.ingestEvent(event).catch((err) => onError?.(err))
     })
     this.client.start()
