@@ -1,0 +1,614 @@
+// @ts-nocheck — legacy plugin code migrated from JavaScript; typed API wrappers live in src/core.
+/**
+ * `@local/dsh-qq-bridge-r25` 的客户端半边：设置里的「QQ 接入」页。
+ *
+ * 与个人记忆页同一套路：bundle 的客户端半边只拿到 `factory(require)`，没有 Host RPC，
+ * 所以数据全走 Host 那条已认证的 `/api/qq-bridge` 路由；只 require `react`，
+ * 颜色只用 `--dsw-alias-*` 主题 token，不加载任何 Harness 客户端包
+ * （`package.json` 的 `dsh.client.inject` 只声明激活顺序，不 import 那些包）。
+ *
+ * 这一页把桥接的全部可操作面都摆出来了：状态、凭据、白名单、待批配对码、
+ * 聊天→会话映射，以及一个不需要真实 QQ 就能跑通链路的模拟器。
+ *
+ * r19：页面里原先硬编码的中文提示（`config.enabled = false`、默认模型未取到、聊天 id 占位
+ * 提示等）全部挪进下面的 `STRINGS`；`zh` 与 `en` 的键集合必须保持 1:1。
+ */
+window.__ModuleLoader__.load({
+  // 规范：这个 id 必须等于包名，否则设置页会静默消失。
+  id: 'qq-bridge',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    /** 已认证的 Host 路由（文档相对路径，同源自动带签名 cookie）。 */
+    const API = 'api/qq-bridge'
+    const NS = 'qqBridge'
+    /** 排在个人记忆（25）之后。 */
+    const ORDER = 30
+    /** 状态轮询间隔：gateway 的连接过程是异步的。 */
+    const POLL_MS = 5000
+
+    const STRINGS = {
+      zh: {
+        title: 'QQ 接入',
+        intro: '把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应一个独立会话，模型的回复走机器人 API 发回去。未授权的人会收到配对码，你在这里放行。',
+        statusTitle: '运行状态',
+        stateLabel: '网关',
+        running: '已启动',
+        stopped: '未启动',
+        connect: '连接',
+        disconnect: '断开',
+        reload: '刷新',
+        received: '已收',
+        sent: '已发',
+        queued: '排队',
+        session: '有会话',
+        lastTurn: '上一轮',
+        replyPreview: '回复预览',
+        workspace: '会话工作目录',
+        workspaceMode: '工作区模式',
+        perChatWorkspace: '每聊天一个',
+        sharedWorkspace: '全部共用',
+        defaultTier: '默认权限档',
+        tierLabel: '权限档',
+        migrateNote: '（下次发言会换代迁移）',
+        route: '模型路由',
+        lastError: '最近错误',
+        noTurn: '还没有处理过消息',
+        credTitle: '机器人凭据',
+        credHint: '写在凭据服务里，不落进 profile 的 YAML。留空表示不改这一项。',
+        appId: 'AppID',
+        clientSecret: 'ClientSecret',
+        configured: '已配置',
+        notConfigured: '未配置',
+        inlineNote: '（当前从 config 读，页面里改不动）',
+        save: '保存凭据',
+        bindTitle: '扫码接入（推荐）',
+        bindHint: '不用去开放平台手动建应用：点下面这个按钮，用手机 QQ 打开给出的链接并确认，DSH 就会拿到这个机器人并自动连上。链接有时效，过期重新点一次即可。',
+        bindStart: '开始扫码接入',
+        bindRestart: '重新开始',
+        bindPending: '等待手机确认…',
+        bindCompleted: '接入完成',
+        bindExpired: '链接已过期',
+        bindFailed: '接入失败',
+        bindOpen: '用手机 QQ 打开',
+        bindCopy: '复制链接',
+        bindCopied: '已复制',
+        bindWaiting: '（正在每 2 秒自动检查）',
+        bindDone: '机器人已创建并保存到凭据服务。',
+        bindConnected: 'gateway 已连上',
+        bindNotConnected: '但 gateway 连接失败',
+        bindScanner: '扫码者 openid',
+        allowTitle: '白名单',
+        allowHint: '这些 openid 可以直接使用机器人。',
+        allowPlaceholder: 'QQ openid',
+        add: '加入',
+        remove: '移除',
+        noAllow: '（空，所有人都要走配对）',
+        wildcard: 'config 里设了 allowFrom: ["*"]，等于全放行',
+        pendingTitle: '待批配对码',
+        pendingHint: '对方发过消息、还没被授权。放行后它下次发言就会被正常处理。',
+        approve: '放行',
+        deny: '拒绝',
+        noPending: '（没有待批配对码）',
+        chatsTitle: '聊天 → 会话',
+        chatsHint: '一个 QQ 聊天固定映射到一个 DSH 会话，重启后会接着上次的上下文。「忘记」只删映射并从侧边栏项目里摘掉，会话日志保留在磁盘上。',
+        noChats: '（还没有聊天映射）',
+        forget: '忘记',
+        simTitle: '模拟一条消息',
+        simHint: '不需要真实 QQ：把消息喂进同一条管线（鉴权→会话→跑真实回合→投递）。勾选"只捕获不外发"时不会真的调用 QQ。',
+        simKind: '类型',
+        simPrivate: '私聊',
+        simGroup: '群聊',
+        simUser: '发送者 openid',
+        simChat: '聊天 id（群聊用群 openid）',
+        simText: '消息内容',
+        simDry: '只捕获不外发',
+        simSend: '跑一遍',
+        simOutcome: '结果',
+        simCaptured: '将发出的内容',
+        simHistory: '最近的模拟记录',
+        busy: '处理中…',
+        loadFailed: '读取失败',
+        actionFailed: '操作失败',
+        nothingCaptured: '（没有要发出的内容）',
+        // r19：原先硬编码在渲染里的文案，全部收进这里，zh/en 键集合保持 1:1。
+        disabledByConfig: '（config.enabled = false）',
+        noDefaultModel: '（默认模型未取到）',
+        chatIdPlaceholder: '（留空=用发送者）',
+        pendingKindSuffix: '（{kind}）',
+      },
+      en: {
+        title: 'QQ bridge',
+        intro: 'Connect the official QQ bot API v2 to DSH: each QQ chat maps to its own session, and replies go back over the bot API. Unauthorized senders get a pairing code you approve here.',
+        statusTitle: 'Status',
+        stateLabel: 'Gateway',
+        running: 'running',
+        stopped: 'stopped',
+        connect: 'Connect',
+        disconnect: 'Disconnect',
+        reload: 'Refresh',
+        received: 'received',
+        sent: 'sent',
+        queued: 'queued',
+        session: 'session',
+        lastTurn: 'Last turn',
+        replyPreview: 'Reply preview',
+        workspace: 'Session workspace',
+        workspaceMode: 'Workspace mode',
+        perChatWorkspace: 'one per chat',
+        sharedWorkspace: 'shared',
+        defaultTier: 'Default tier',
+        tierLabel: 'Tier',
+        migrateNote: '(migrates on the next message)',
+        route: 'Model route',
+        lastError: 'Last error',
+        noTurn: 'no message handled yet',
+        credTitle: 'Bot credentials',
+        credHint: 'Stored in the credential service, not in the profile YAML. Leave a field empty to keep it unchanged.',
+        appId: 'AppID',
+        clientSecret: 'ClientSecret',
+        configured: 'configured',
+        notConfigured: 'not configured',
+        inlineNote: '(currently read from config; edit the profile patch instead)',
+        save: 'Save credentials',
+        bindTitle: 'Scan to connect (recommended)',
+        bindHint: 'No need to create an app in the QQ console by hand: click the button, open the link in mobile QQ and confirm — DSH receives the bot and connects it automatically. The link expires; just start again if it does.',
+        bindStart: 'Start scan-to-connect',
+        bindRestart: 'Start over',
+        bindPending: 'Waiting for phone confirmation…',
+        bindCompleted: 'Connected',
+        bindExpired: 'Link expired',
+        bindFailed: 'Failed',
+        bindOpen: 'Open in mobile QQ',
+        bindCopy: 'Copy link',
+        bindCopied: 'Copied',
+        bindWaiting: '(checking every 2 seconds)',
+        bindDone: 'The bot was created and saved to the credential service.',
+        bindConnected: 'gateway connected',
+        bindNotConnected: 'but the gateway connection failed',
+        bindScanner: 'Scanner openid',
+        allowTitle: 'Allowlist',
+        allowHint: 'These openids may use the bot directly.',
+        allowPlaceholder: 'QQ openid',
+        add: 'Add',
+        remove: 'Remove',
+        noAllow: '(empty — everyone goes through pairing)',
+        wildcard: 'config sets allowFrom: ["*"], so everyone is allowed',
+        pendingTitle: 'Pending pairing codes',
+        pendingHint: 'They messaged but are not authorized yet. Approving lets their next message be handled.',
+        approve: 'Approve',
+        deny: 'Deny',
+        noPending: '(no pending codes)',
+        chatsTitle: 'Chat → session',
+        chatsHint: 'One QQ chat is pinned to one DSH session and resumes the same context after a restart. Forget drops the mapping and removes it from the sidebar project; the session log stays on disk.',
+        noChats: '(no chat mappings yet)',
+        forget: 'Forget',
+        simTitle: 'Simulate a message',
+        simHint: 'No real QQ needed: feeds one message through the same pipeline (authz → session → real turn → delivery). With capture-only checked, nothing is sent to QQ.',
+        simKind: 'Kind',
+        simPrivate: 'Private',
+        simGroup: 'Group',
+        simUser: 'Sender openid',
+        simChat: 'Chat id (group openid for groups)',
+        simText: 'Message text',
+        simDry: 'Capture only, do not send',
+        simSend: 'Run it',
+        simOutcome: 'Outcome',
+        simCaptured: 'Would send',
+        simHistory: 'Recent simulations',
+        busy: 'Working…',
+        loadFailed: 'Load failed',
+        actionFailed: 'Action failed',
+        nothingCaptured: '(nothing to send)',
+        // r19：same keys as `zh`, in the same order.
+        disabledByConfig: ' (config.enabled = false)',
+        noDefaultModel: '(no default model resolved)',
+        chatIdPlaceholder: '(empty = the sender)',
+        pendingKindSuffix: ' ({kind})',
+      },
+    }
+
+    /** 一行的失败说明。 */
+    const messageOf = (error) => (error instanceof Error ? error.message : String(error))
+
+    /**
+     * 把 `{name}` 占位符替换成实际值。
+     *
+     * r19：带数据的文案也走 STRINGS（例如「（群聊）」里的类型），所以需要这一个小填充器；
+     * 占位符没被提供时原样保留，不会渲染出 `undefined`。
+     * @param text - 已本地化的模板。
+     * @param values - 占位符值。
+     * @returns 填充后的文本。
+     */
+    const fill = (text, values) => String(text).replace(/\{(\w+)\}/gu, (whole, key) =>
+      (values[key] === undefined ? whole : String(values[key])))
+
+    /**
+     * 网关状态对应一个颜色语义。
+     * @param state - 客户端状态字符串。
+     * @returns CSS 类后缀。
+     */
+    const stateTone = (state) => {
+      if (state === 'connected') return 'ok'
+      if (state === 'connecting' || state === 'reconnecting') return 'warn'
+      if (state === 'error' || state === 'disconnected') return 'error'
+      return 'idle'
+    }
+
+    /** 设置里的「QQ 接入」页。 */
+    function QqPage(props) {
+      const t = props.t ?? ((key) => STRINGS.zh[key] ?? key)
+      const [data, setData] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState(null)
+      const [appId, setAppId] = React.useState('')
+      const [clientSecret, setClientSecret] = React.useState('')
+      const [allowInput, setAllowInput] = React.useState('')
+      const [sim, setSim] = React.useState({ kind: 'c2c', userId: 'SIM-USER', chatId: '', text: '', dryRun: true })
+      const [simResult, setSimResult] = React.useState(null)
+      const alive = React.useRef(true)
+      const tRef = React.useRef(t)
+      tRef.current = t
+
+      React.useEffect(() => () => {
+        alive.current = false
+      }, [])
+
+      const load = React.useCallback(async (silent) => {
+        if (silent !== true) setBusy(true)
+        try {
+          const response = await fetch(API, { method: 'GET', headers: { accept: 'application/json' } })
+          const payload = await response.json()
+          if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`)
+          if (!alive.current) return
+          setData(payload)
+        } catch (error) {
+          if (alive.current && silent !== true) setNotice({ kind: 'error', text: `${tRef.current('loadFailed')}：${messageOf(error)}` })
+        } finally {
+          if (alive.current && silent !== true) setBusy(false)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        void load(false)
+        const timer = setInterval(() => {
+          void load(true)
+        }, POLL_MS)
+        return () => clearInterval(timer)
+      }, [load])
+
+      const call = React.useCallback(async (action, payload, options) => {
+        if (options?.silent !== true) setBusy(true)
+        setNotice(null)
+        try {
+          const response = await fetch(API, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action, ...(payload ?? {}) }),
+          })
+          const body = await response.json()
+          if (body?.status !== undefined) {
+            setData((current) => ({ ...(current ?? {}), status: body.status }))
+          }
+          if (!response.ok) throw new Error(body?.error ?? `HTTP ${response.status}`)
+          return body
+        } catch (error) {
+          setNotice({ kind: 'error', text: `${tRef.current('actionFailed')}：${messageOf(error)}` })
+          return null
+        } finally {
+          if (alive.current) setBusy(false)
+        }
+      }, [])
+
+      const status = data?.status ?? null
+      const clientState = status?.client?.state ?? 'idle'
+      const bindInfo = status?.bind ?? null
+
+      // 扫码等待期间自动轮询（静默，不打扰页面上的其他操作）。
+      React.useEffect(() => {
+        if (bindInfo?.status !== 'pending') return undefined
+        const timer = setInterval(() => {
+          void call('pollBind', undefined, { silent: true })
+        }, 3000)
+        return () => clearInterval(timer)
+      }, [bindInfo?.status, call])
+
+      const row = (label, value) => h('div', { className: 'dshqq-row' },
+        h('span', { className: 'dshqq-key' }, label),
+        h('span', { className: 'dshqq-value' }, value))
+
+      const button = (label, onClick, options) => h('button', {
+        type: 'button',
+        className: `dshqq-btn${options?.primary === true ? ' dshqq-btn-primary' : ''}`,
+        disabled: busy || options?.disabled === true,
+        onClick,
+      }, label)
+
+      const section = (titleKey, children) => h('section', { className: 'dshqq-section' },
+        h('h3', { className: 'dshqq-title' }, t(titleKey)),
+        children)
+
+      const bindSection = section('bindTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('bindHint')),
+          bindInfo === null
+            ? h('div', { className: 'dshqq-actions' },
+              button(t('bindStart'), () => void call('beginBind'), { primary: true }))
+            : h(React.Fragment, null,
+              h('div', { className: 'dshqq-actions' },
+                bindInfo.status === 'pending'
+                  ? h('span', { className: 'dshqq-pill dshqq-pill-warn' }, t('bindPending'))
+                  : bindInfo.status === 'completed'
+                    ? h('span', { className: 'dshqq-pill dshqq-pill-ok' }, t('bindCompleted'))
+                    : h('span', { className: 'dshqq-pill dshqq-pill-error' },
+                      bindInfo.status === 'expired' ? t('bindExpired') : t('bindFailed'))),
+              bindInfo.url === null || bindInfo.url === undefined ? null : h('div', { className: 'dshqq-entry' },
+                h('a', { className: 'dshqq-link', href: bindInfo.url, target: '_blank', rel: 'noreferrer' }, t('bindOpen')),
+                button(t('bindCopy'), () => {
+                  const clipboard = globalThis.navigator?.clipboard
+                  if (clipboard === undefined || typeof clipboard.writeText !== 'function') {
+                    setNotice({ kind: 'error', text: bindInfo.url })
+                    return
+                  }
+                  void clipboard.writeText(bindInfo.url)
+                    .then(() => setNotice({ kind: 'ok', text: t('bindCopied') }))
+                    .catch(() => setNotice({ kind: 'error', text: bindInfo.url }))
+                })),
+              bindInfo.url === null || bindInfo.url === undefined
+                ? null
+                : h('p', { className: 'dshqq-path' }, bindInfo.url),
+              bindInfo.status === 'pending' ? h('p', { className: 'dshqq-hint' }, t('bindWaiting')) : null,
+              bindInfo.status === 'pending'
+                ? null
+                : h('p', { className: 'dshqq-hint' },
+                  `${t('bindDone')} AppID ${bindInfo.appId ?? '?'}`
+                  + `${bindInfo.openId === '' || bindInfo.openId === null || bindInfo.openId === undefined ? '' : ` · ${t('bindScanner')} ${bindInfo.openId}`}`
+                  + ` · ${bindInfo.connected === true ? t('bindConnected') : t('bindNotConnected')}`),
+              bindInfo.error === null || bindInfo.error === undefined
+                ? null
+                : h('p', { className: 'dshqq-notice dshqq-notice-error' }, bindInfo.error),
+              bindInfo.status === 'pending'
+                ? null
+                : h('div', { className: 'dshqq-actions' },
+                  button(t('bindRestart'), () => void call('beginBind'))))))
+
+      const statusSection = h('section', { className: 'dshqq-section' },
+        h('div', { className: 'dshqq-head' },
+          h('h3', { className: 'dshqq-title' }, t('statusTitle')),
+          h('span', { className: `dshqq-pill dshqq-pill-${stateTone(clientState)}` },
+            `${t('stateLabel')}: ${clientState}`)),
+        status === null ? null : h(React.Fragment, null,
+          row(t('running'), `${status.running ? t('running') : t('stopped')}${status.enabled ? '' : t('disabledByConfig')}`),
+          status.client === null ? null : row(' ', `${t('received')} ${status.client.messagesSeen} · ${t('sent')} ${status.client.messagesSent} · ${t('queued')} ${status.queueDepth}${status.client.gatewaySession ? ` · ${t('session')}` : ''}`),
+          row(t('workspace'), status.workspacePath ?? ''),
+          status.permissions === undefined
+            ? null
+            : row(t('workspaceMode'), status.perChatWorkspace === true
+              ? `${t('perChatWorkspace')} · ${status.workspaceRoot ?? ''}`
+              : `${t('sharedWorkspace')} · ${status.workspacePath ?? ''}`),
+          status.permissions === undefined
+            ? null
+            : row(t('defaultTier'), `${status.permissions.defaultTier} · ${Object.keys(status.permissions.tiers).join(' / ')}`),
+          row(t('route'), status.route === null ? t('noDefaultModel') : `${status.route.provider ?? '?'} / ${status.route.model ?? '?'}`),
+          status.lastTurn === null || status.lastTurn === undefined
+            ? row(t('lastTurn'), t('noTurn'))
+            : row(t('lastTurn'), `${new Date(status.lastTurn.at).toLocaleTimeString()} · ${status.lastTurn.kind} · ${status.lastTurn.replied ? '✓' : '—'} · ${status.lastTurn.elapsedMs}ms · ${status.lastTurn.settled ?? ''}`),
+          status.lastTurn?.replyPreview ? row(t('replyPreview'), status.lastTurn.replyPreview) : null,
+          status.lastError === null ? null : row(t('lastError'), status.lastError)),
+        h('div', { className: 'dshqq-actions' },
+          button(t('connect'), () => void call('connect')),
+          button(t('disconnect'), () => void call('disconnect')),
+          button(t('reload'), () => void load(false))))
+
+      const credentials = status?.credentials ?? null
+      const credRow = (label, info, value, setValue, secret) => h('div', { className: 'dshqq-entry' },
+        h('span', { className: 'dshqq-key' }, label),
+        h('span', { className: `dshqq-pill dshqq-pill-${info?.configured === true ? 'ok' : 'idle'}` },
+          info?.configured === true ? t('configured') : t('notConfigured')),
+        h('input', {
+          className: 'dshqq-input',
+          type: secret === true ? 'password' : 'text',
+          value,
+          placeholder: info?.ref ?? label,
+          'aria-label': label,
+          onChange: (event) => setValue(event.target.value),
+        }))
+
+      const credentialsSection = section('credTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('credHint')),
+          data === null ? null : h(React.Fragment, null,
+            credRow(t('appId'), credentials?.appId, appId, setAppId, false),
+            credRow(t('clientSecret'), credentials?.clientSecret, clientSecret, setClientSecret, true),
+            h('div', { className: 'dshqq-actions' },
+              button(t('save'), async () => {
+                const result = await call('setCredentials', { appId, clientSecret })
+                if (result !== null) {
+                  setAppId('')
+                  setClientSecret('')
+                }
+              }, { primary: true })))))
+
+      const allowSection = section('allowTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('allowHint')),
+          (status?.allowFrom ?? []).includes('*') ? h('p', { className: 'dshqq-notice' }, t('wildcard')) : null,
+          (status?.allow ?? []).length === 0
+            ? h('p', { className: 'dshqq-empty' }, t('noAllow'))
+            : (status?.allow ?? []).map(entry => h('div', { className: 'dshqq-entry', key: entry },
+              h('span', { className: 'dshqq-value dshqq-mono' }, entry),
+              button(t('remove'), () => void call('revoke', { userId: entry })))),
+          h('div', { className: 'dshqq-entry' },
+            h('input', {
+              className: 'dshqq-input',
+              value: allowInput,
+              placeholder: t('allowPlaceholder'),
+              'aria-label': t('allowPlaceholder'),
+              onChange: (event) => setAllowInput(event.target.value),
+            }),
+            button(t('add'), async () => {
+              const result = await call('allow', { userId: allowInput })
+              if (result !== null) setAllowInput('')
+            }))))
+
+      const pendingSection = section('pendingTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('pendingHint')),
+          (status?.pending ?? []).length === 0
+            ? h('p', { className: 'dshqq-empty' }, t('noPending'))
+            : (status?.pending ?? []).map(entry => h('div', { className: 'dshqq-entry', key: entry.code },
+              h('span', { className: 'dshqq-code' }, entry.code),
+              h('span', { className: 'dshqq-value dshqq-mono' }, `${entry.userId}${fill(t('pendingKindSuffix'), { kind: entry.kind })}`),
+              button(t('approve'), () => void call('approve', { code: entry.code }), { primary: true }),
+              button(t('deny'), () => void call('deny', { code: entry.code }))))))
+
+      const chatsSection = section('chatsTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('chatsHint')),
+          (status?.chats ?? []).length === 0
+            ? h('p', { className: 'dshqq-empty' }, t('noChats'))
+            : (status?.chats ?? []).map(entry => h('div', { className: 'dshqq-entry', key: entry.key },
+              h('span', { className: 'dshqq-key dshqq-mono' }, entry.key),
+              h('span', { className: 'dshqq-value dshqq-mono' },
+                `${entry.sessionId}`
+                + `${typeof entry.tier === 'string' ? ` · ${t('tierLabel')} ${entry.tier}` : ''}`
+                + `${typeof entry.workspace === 'string' ? ` · ${entry.workspace}` : ''}`
+                + `${typeof entry.workspace === 'string' && typeof entry.expectedWorkspace === 'string' && entry.workspace !== entry.expectedWorkspace ? ` ${t('migrateNote')}` : ''}`),
+              button(t('forget'), () => void call('forgetChat', { key: entry.key }))))))
+
+      const simulateSection = section('simTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('simHint')),
+          h('div', { className: 'dshqq-entry' },
+            h('span', { className: 'dshqq-key' }, t('simKind')),
+            h('select', {
+              className: 'dshqq-input dshqq-select',
+              value: sim.kind,
+              'aria-label': t('simKind'),
+              onChange: (event) => setSim({ ...sim, kind: event.target.value }),
+            },
+            h('option', { value: 'c2c' }, t('simPrivate')),
+            h('option', { value: 'group' }, t('simGroup')))),
+          h('div', { className: 'dshqq-entry' },
+            h('span', { className: 'dshqq-key' }, t('simUser')),
+            h('input', {
+              className: 'dshqq-input',
+              value: sim.userId,
+              'aria-label': t('simUser'),
+              onChange: (event) => setSim({ ...sim, userId: event.target.value }),
+            })),
+          h('div', { className: 'dshqq-entry' },
+            h('span', { className: 'dshqq-key' }, t('simChat')),
+            h('input', {
+              className: 'dshqq-input',
+              value: sim.chatId,
+              placeholder: sim.kind === 'group' ? 'GROUP_OPENID' : t('chatIdPlaceholder'),
+              'aria-label': t('simChat'),
+              onChange: (event) => setSim({ ...sim, chatId: event.target.value }),
+            })),
+          h('div', { className: 'dshqq-entry' },
+            h('span', { className: 'dshqq-key' }, t('simText')),
+            h('input', {
+              className: 'dshqq-input',
+              value: sim.text,
+              'aria-label': t('simText'),
+              onChange: (event) => setSim({ ...sim, text: event.target.value }),
+            })),
+          h('label', { className: 'dshqq-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: sim.dryRun,
+              onChange: (event) => setSim({ ...sim, dryRun: event.target.checked }),
+            }),
+            ` ${t('simDry')}`),
+          h('div', { className: 'dshqq-actions' },
+            button(busy ? t('busy') : t('simSend'), async () => {
+              const result = await call('simulate', sim)
+              if (result !== null) setSimResult(result.record ?? null)
+            }, { primary: true })),
+          simResult === null ? null : h('div', { className: 'dshqq-result' },
+            row(t('simOutcome'), simResult.outcome ?? ''),
+            row(t('simCaptured'), (simResult.captured ?? []).length === 0
+              ? t('nothingCaptured')
+              : (simResult.captured ?? []).map(item => `[${item.kind}→${item.chatId}] ${item.text}`).join('\n'))),
+          (data?.simulated ?? []).length === 0 ? null : h('div', null,
+            h('h4', { className: 'dshqq-subtitle' }, t('simHistory')),
+            (data.simulated ?? []).slice(0, 5).map(entry => h('div', { className: 'dshqq-entry', key: `${entry.at}-${entry.input?.messageId ?? ''}` },
+              h('span', { className: 'dshqq-key' }, new Date(entry.at).toLocaleTimeString()),
+              h('span', { className: 'dshqq-value' }, `${entry.outcome} · ${entry.input?.kind}/${entry.input?.userId} · ${JSON.stringify(entry.input?.text ?? '').slice(0, 50)}`))))))
+
+      if (data === null) {
+        return h('div', { className: 'dshqq-root' },
+          h('style', null, CSS),
+          h('p', { className: 'dshqq-hint' }, busy ? t('busy') : ''))
+      }
+
+      return h('div', { className: 'dshqq-root' },
+        h('style', null, CSS),
+        h('p', { className: 'dshqq-intro' }, t('intro')),
+        notice === null ? null : h('p', {
+          className: `dshqq-notice ${notice.kind === 'error' ? 'dshqq-notice-error' : ''}`,
+          role: 'status',
+        }, notice.text),
+        bindSection,
+        statusSection,
+        credentialsSection,
+        pendingSection,
+        allowSection,
+        chatsSection,
+        simulateSection)
+    }
+
+    const CSS = `
+.dshqq-root { display: flex; flex-direction: column; gap: 18px; }
+.dshqq-intro { margin: 0; font-size: 13px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }
+.dshqq-link { font-size: 13px; color: var(--dsw-alias-brand-primary); }
+.dshqq-notice { margin: 0; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-state-warn-primary); }
+.dshqq-notice-error { color: var(--dsw-alias-state-error-primary); }
+.dshqq-section { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
+.dshqq-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dshqq-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dshqq-subtitle { margin: 8px 0 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dshqq-hint { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
+.dshqq-empty { margin: 0; padding: 2px 0; font-size: 13px; color: var(--dsw-alias-label-secondary); }
+.dshqq-row { display: flex; gap: 10px; align-items: baseline; font-size: 12px; }
+.dshqq-key { min-width: 118px; color: var(--dsw-alias-label-secondary); }
+.dshqq-value { flex: 1; color: var(--dsw-alias-label-primary); word-break: break-all; white-space: pre-wrap; }
+.dshqq-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.dshqq-entry { display: flex; gap: 8px; align-items: center; }
+.dshqq-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; letter-spacing: 1px; color: var(--dsw-alias-brand-primary); font-weight: 600; }
+.dshqq-pill { flex: none; font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
+.dshqq-pill-ok { color: var(--dsw-alias-state-success-primary); border-color: var(--dsw-alias-state-success-primary); }
+.dshqq-pill-warn { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
+.dshqq-pill-error { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
+.dshqq-pill-idle { color: var(--dsw-alias-state-idle-primary); }
+.dshqq-input { flex: 1; min-width: 0; font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+.dshqq-select { max-width: 160px; }
+.dshqq-input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; border-color: var(--dsw-alias-brand-primary); }
+.dshqq-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dshqq-btn { flex: none; font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 6px; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.dshqq-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); }
+.dshqq-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dshqq-btn:disabled { opacity: 0.45; cursor: default; }
+.dshqq-btn-primary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }
+.dshqq-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dshqq-result { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+`
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, STRINGS))
+        const t = ctx.locale.bind(NS)
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'qq-bridge',
+          order: ORDER,
+          locale: NS,
+          label: () => t('title'),
+        }, QqPage))
+      },
+    }
+  },
+})

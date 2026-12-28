@@ -1,0 +1,64 @@
+{
+  "name": "qq-bridge",
+  "version": "0.11.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "TypeScript toolkit for QQ group chat archiving, context building, OneBot 11 / LLBot (NTQQ) adapters, GitHub update checks and a DeepSeek Harness (DSH) plugin",
+  "main": "./dist/plugin/index.js",
+  "exports": {
+    ".": "./dist/plugin/index.js",
+    "./client": "./dist/plugin/client.js",
+    "./core": "./dist/core/index.js",
+    "./onebot": "./dist/adapters/onebot/index.js",
+    "./llbot": "./dist/adapters/llbot/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "bin": {
+    "qq-bridge-update-check": "./dist/cli/update-check.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/chunk.test.js dist/tests/normalize.test.js dist/tests/archive.test.js dist/tests/stickers.test.js dist/tests/update-check.test.js dist/tests/llbot-adapter.test.js",
+    "check": "npm run test",
+    "prepack": "npm run build",
+    "update-check": "node dist/cli/update-check.js"
+  },
+  "files": [
+    "dist",
+    "locale",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "PLUGIN.md",
+    "PLUGIN.zh.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Andrew1517H/qq-bridge.git"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "@types/node": "^24.0.0"
+  }
+}

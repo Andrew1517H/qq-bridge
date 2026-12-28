@@ -1,0 +1,349 @@
+// @ts-nocheck — legacy plugin code migrated from JavaScript; typed API wrappers live in src/core.
+/**
+ * 租户隔离（r20 新增）：一个 QQ 聊天 = 一个工作区目录 + 一个权限档。
+ *
+ * r19 及以前，所有聊天共用一个 `workspacePath`。会话本身是分开的（`qqbot-c2c-<openid>`），
+ * 但**工作区层是共享的**：同一个 `cwd` 意味着同一份 `.dsh/WORKING.md`（项目记忆，会注入每一次
+ * 请求）、同一份 `AGENTS.md`、同一批文件——A 聊出来的东西会被注入进 B 的会话。本模块把这一层
+ * 也拆开，并顺手把"谁能做什么"变成可声明的档位。
+ *
+ * 三件事在这里，都是纯函数（因此可以脱离 Host 单测）：
+ *
+ * 1. **目录派生**：`<root>/<kind>-<id>`。QQ 的 openid 是 32 位十六进制，天然是合法目录名；
+ *    模拟消息可能带任意字符串，所以一律过一遍白名单化 + Windows 保留名保护。
+ * 2. **档位解析**：内置 `owner` / `guest` / `readonly` 三档，配置可以逐档覆盖字段。
+ * 3. **强制**：一个同步 guard，做两件事——工具白名单，以及（当档声明 `paths: workspace` 时）
+ *    拒绝任何解析后落在该聊天工作区之外的路径参数。
+ *
+ * 为什么强制走 guard 而不是 `tools.restrict()`：契约明说 restrict 只作用于**全局**工具
+ * （"scoped registrations remain visible"），而 QQ 会话的工具是 agent 预设按会话挂上去的、
+ * 属于作用域注册——restrict 对它们无效。guard 在执行管线里，对所有工具生效，是唯一可靠的
+ * 位置。另外 restrict 对未知工具名会**抛错**，用错一个名字就会让 agent 建不起来。
+ *
+ * 诚实的边界：`paths: workspace` 只对**带路径参数**的工具可靠（read/write/edit/glob/grep/
+ * read_image 的 `file_path`/`path`）。`pwsh` 一旦在某档被允许，命令里的 `cd ..`、`Get-Content
+ * C:\...` 都是静态拦不住的——所以受限档的默认工具表里没有 pwsh，配置里自己放行它会有对应警告。
+ */
+import { resolve as resolvePath, sep } from 'node:path'
+
+/**
+ * 只有读能力的工具：readonly 与 guest 的公共部分。
+ *
+ * 刻意**不含** `obsidian_search` / `obsidian_read` / `obsidian_overview`：那三个工具的 `path`
+ * 是「库内相对路径」而不是文件系统路径，所以 `findEscapingPath` 会把它解析成工作区里的路径
+ * 而放行——工作区边界对它们**不生效**，等于把整个知识库（含私人笔记）开放给这个聊天。
+ * 想开放就由 owner 档来做，或在 `permissions.tiers` 里显式加回来。
+ *
+ * 也刻意不含 `skill`：技能文件在全局 `~/.dsh/skills`，属于工作区之外。
+ */
+const READ_ONLY_TOOLS = [
+  'read',
+  'glob',
+  'grep',
+  'read_image',
+  'web_search',
+  'web_fetch',
+  'todo_write',
+  'session_search',
+]
+
+/**
+ * 内置档位。
+ *
+ * - `owner`：`allow: null` 表示不做工具裁剪，`paths: anywhere` 表示不做路径边界——等于 r19 的行为。
+ * - `guest`：能在**自己的工作区**里读写（read/write/edit/glob/grep），能联网；没有 shell、
+ *   碰不到知识库、碰不到全局记忆、起不了子 agent、碰不到平台面。
+ * - `readonly`：guest 再去掉所有写类工具（含自己工作区内的写）。
+ *
+ * 三档都**不含**：`memory`（写全局 `$DSH_HOME/AGENTS.md`，会溢出到你和其他用户）、
+ * `obsidian_write`（改你的库）、`subagent`/`workflow`/`spawn_teammate`（新建的 agent 不受本会话
+ * 的 guard 约束，是绕过的正门）、`plugin_manager`/`cordis_*`（平台面）、
+ * `ask_user_question`（QQ 会话没有问答 UI，用了会挂在等待里）。
+ *
+ * **工具层拦不住的那一层**：`$DSH_HOME/AGENTS.md`（含记忆条目）是官方 agent-instructions
+ * **注入**进上下文的，不是工具读取——所以它出现在每个会话里，禁 `memory` 工具并不能把它拿掉。
+ */
+export const BUILTIN_TIERS = {
+  owner: { paths: 'anywhere', allow: null, deny: [] },
+  guest: { paths: 'workspace', allow: [...READ_ONLY_TOOLS, 'write', 'edit', 'workspace_memory'], deny: [] },
+  readonly: { paths: 'workspace', allow: [...READ_ONLY_TOOLS], deny: [] },
+}
+
+/**
+ * 受限档要从**工具列表**里藏掉的全局工具。
+ *
+ * 这些是别的插件注册在**全局平面**的工具（obsidian-bridge 的 `obsidian_*`、memory 的 `memory`、
+ * 平台面的 `cordis_*`…）。它们的**执行**已经被 guard 拒了；藏起来是因为工具挂在列表里却被拒时，
+ * 模型通常会换个参数再试一次——白耗上下文与时间。
+ *
+ * 为什么只有 `restrict` 能藏它们、而权限强制必须靠 guard：契约里 `tools.restrict()` 恰好
+ * **只作用于全局工具**（"scoped registrations remain visible"），而 preset 挂的工具是作用域注册、
+ * 本来就不在全局列表里。两者正好互补——restrict 管"看得见"，guard 管"跑得动"。
+ *
+ * 注意两条：
+ * 1. **不能**放本档 `allow` 里已有的名字（那等于把它自己也藏了）；
+ * 2. `restrict` 对**未知工具名会整体抛错**（不是逐个跳过），所以 bridge 侧先用
+ *    `tools.schemas()` 的全局视图取交集，再交给它——这样装了/卸了插件都不会炸。
+ */
+export const HIDDEN_GLOBAL_TOOLS = [
+  // 记忆：写全局 `$DSH_HOME/AGENTS.md`，会影响你和别的用户。
+  'memory',
+  // 知识库：它们的 path 是"库内相对路径"，工作区边界对它们不生效。
+  'obsidian_search',
+  'obsidian_read',
+  'obsidian_write',
+  'obsidian_overview',
+  // 平台面。
+  'plugin_manager',
+  'cordis_inspect_list',
+  'cordis_inspect_query',
+  // 会话检索：`session_search` 在受限档的 allow 里（它按 cwd 过滤，安全），
+  // 但下面这些能按 id 读**任意**会话，不给。
+  'session_trace',
+  'session_event_search',
+  'session_event_read',
+  'session_event_trace',
+  // 别的会话/交接面。
+  'present',
+  'get_goal',
+  'create_goal',
+  'update_goal',
+  'list_agents',
+  'send_message',
+  'interrupt_agent',
+  'job_list',
+  'job_output',
+  'job_kill',
+]
+
+/** Windows 保留设备名：做成目录名会直接失败。 */
+const RESERVED_NAMES = new Set([
+  'con', 'prn', 'aux', 'nul',
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap(index => [`com${index}`, `lpt${index}`]),
+])
+
+/**
+ * 把一个字符串收拾成安全的单层目录名。
+ * @param value - 原始值（openid、群 id，或模拟消息里的任意串）。
+ * @param maxLength - 截断长度。
+ * @returns 合法且非空的目录段。
+ */
+export function sanitizeSegment(value, maxLength = 48) {
+  const cleaned = String(value ?? '')
+    .replace(/[^A-Za-z0-9._-]/gu, '_')
+    .replace(/^[._-]+/u, '')
+    .slice(0, maxLength)
+  if (cleaned.length === 0) return 'unknown'
+  return RESERVED_NAMES.has(cleaned.toLowerCase()) ? `_${cleaned}` : cleaned
+}
+
+/**
+ * 聊天键 → 目录名。
+ * @param chatKey - `c2c:<openid>` / `group:<group_openid>`。
+ * @returns 形如 `c2c-abc12345…` 的单层目录名。
+ */
+export function chatSlug(chatKey) {
+  const text = String(chatKey ?? '')
+  const index = text.indexOf(':')
+  const kind = index === -1 ? 'chat' : text.slice(0, index)
+  const id = index === -1 ? text : text.slice(index + 1)
+  return `${sanitizeSegment(kind, 16)}-${sanitizeSegment(id, 48)}`
+}
+
+/**
+ * 这个聊天的工作区目录。
+ * @param root - 工作区根目录。
+ * @param chatKey - 聊天键。
+ * @returns 绝对路径。
+ */
+export function workspaceDirFor(root, chatKey) {
+  return resolvePath(String(root), chatSlug(chatKey))
+}
+
+/**
+ * 目录归属说明（人读，不是给模型看的——所以是 README 而不是 AGENTS.md，
+ * 后者会被注入该目录的每一次请求、白耗上下文）。
+ * @param chatKey - 聊天键。
+ * @param workspaceDir - 目录绝对路径。
+ * @param createdAt - 创建时间（ISO）。
+ * @returns Markdown 文本。
+ */
+export function workspaceReadme(chatKey, workspaceDir, createdAt) {
+  return [
+    '# QQ 工作区',
+    '',
+    '这个目录由 `qq-bridge` 插件自动创建和维护，属于**一个** QQ 聊天，不要手工把它挪用到别处。',
+    '',
+    `- 聊天键：\`${chatKey}\``,
+    `- 目录：\`${workspaceDir}\``,
+    `- 创建时间：${createdAt}`,
+    '',
+    '这个聊天里的 DSH 会话的 cwd 就是这个目录，所以这里的东西（包括 `.dsh/WORKING.md` 项目记忆）',
+    '只属于这个聊天，不会与别的 QQ 用户共享。',
+    '',
+  ].join('\n')
+}
+
+/**
+ * 解析一个档位：内置默认 + 配置覆盖（逐字段）。
+ * @param name - 档位名。
+ * @param configured - 配置里 `permissions.tiers` 的该档定义，可能缺席。
+ * @returns `{ name, paths, allow, deny }`。
+ */
+export function normalizeTier(name, configured) {
+  const base = BUILTIN_TIERS[name] ?? { paths: 'workspace', allow: [], deny: [] }
+  const given = configured !== null && typeof configured === 'object' ? configured : {}
+  const paths = given.paths === 'anywhere' ? 'anywhere' : given.paths === 'workspace' ? 'workspace' : base.paths
+  // 空数组当作"没写"，沿用内置。
+  //
+  // 为什么必须这么判：schemastery 会给**没写的数组字段**填 `[]`，于是配置里只写
+  // `tiers: { guest: { preset: qq-guest } }` 时，`given.allow` 是 `[]` 而不是 undefined
+  // —— `Array.isArray([])` 为真，白名单就成了空集，那一档变成"什么都不允许"。
+  // 2026-09-29 实测踩到：访客的 `write` 突然被拒，看 snapshot 才发现 allow 是空的。
+  // 代价：没法用空数组表达"什么都不允许"；要锁死就写一个不存在的工具名（如 `__none__`）。
+  const allow = Array.isArray(given.allow) && given.allow.length > 0 ? given.allow.map(String) : base.allow
+  const deny = Array.isArray(given.deny) ? given.deny.map(String) : [...base.deny]
+  // 这一档的会话挂哪个 agent preset。给了就用它——访客档挂一个**不含 `agent-instructions`**
+  // 的 preset，于是连全局 `AGENTS.md`（含记忆条目）都进不了它的上下文。这是工具层做不到的
+  // 那一层隔离：guard 只能拦"工具调用"，拦不住"被注入的东西"。
+  const preset = typeof given.preset === 'string' && given.preset.trim().length > 0
+    ? given.preset.trim()
+    : typeof base.preset === 'string' ? base.preset : undefined
+  return { name, paths, allow: allow === null ? null : allow, deny, preset }
+}
+
+/**
+ * 解析全部档位：内置三档 + 配置里出现的自定义档。
+ * @param configured - `permissions.tiers`。
+ * @returns 档名 → 档定义。
+ */
+export function resolveTiers(configured) {
+  const map = configured !== null && typeof configured === 'object' ? configured : {}
+  const names = new Set([...Object.keys(BUILTIN_TIERS), ...Object.keys(map)])
+  const tiers = {}
+  for (const name of names) tiers[name] = normalizeTier(name, map[name])
+  return tiers
+}
+
+/**
+ * 一个聊天用哪个档。
+ *
+ * 查找顺序：完整聊天键（`c2c:<openid>`）→ 裸 id（`<openid>`）→ `defaultTier`。
+ * 支持裸 id 是因为私聊时聊天键里那段就是对方的 openid，写配置时更自然。
+ * @param permissions - 解析后的 `permissions` 配置。
+ * @param chatKey - 聊天键。
+ * @param userId - 该条消息的发送者 openid（兜底查找用）。
+ * @returns `{ tierName, tier, matchedBy }`。
+ */
+export function tierForChat(permissions, chatKey, userId) {
+  // 容忍一份不完整的权限配置（单测里的假 config、旧状态、或 schema 没跑到的情况）：
+  // 缺档位就补上内置三档，缺默认档就按 guest。**绝不**因为缺字段而变成不限制。
+  const source = permissions !== null && typeof permissions === 'object' ? permissions : {}
+  const tiers = source.tiers !== null && typeof source.tiers === 'object' && Object.keys(source.tiers).length > 0
+    ? source.tiers
+    : resolveTiers(undefined)
+  const users = source.users !== null && typeof source.users === 'object' ? source.users : {}
+  const fallback = typeof source.defaultTier === 'string' && source.defaultTier.length > 0
+    ? source.defaultTier
+    : 'guest'
+  let tierName = null
+  let matchedBy = null
+  if (Object.prototype.hasOwnProperty.call(users, chatKey)) {
+    tierName = users[chatKey]
+    matchedBy = chatKey
+  } else if (userId !== undefined && Object.prototype.hasOwnProperty.call(users, userId)) {
+    tierName = users[userId]
+    matchedBy = userId
+  }
+  if (tierName === null || !Object.prototype.hasOwnProperty.call(tiers, tierName)) {
+    if (tierName !== null && !Object.prototype.hasOwnProperty.call(tiers, tierName)) {
+      matchedBy = `${matchedBy} (未知档 ${tierName}，回落到默认)`
+    }
+    tierName = Object.prototype.hasOwnProperty.call(tiers, fallback) ? fallback : 'guest'
+  }
+  return { tierName, tier: tiers[tierName] ?? normalizeTier('guest'), matchedBy }
+}
+
+/** 会把值当路径用的参数名（跨工具取并集）。 */
+const PATH_ARGUMENTS = ['file_path', 'path', 'workdir', 'directory', 'cwd', 'root']
+
+/**
+ * 判断一个路径是否落在目录之内（大小写与分隔符归一后比较）。
+ * @param directory - 允许的根目录。
+ * @param target - 待判定的路径。
+ * @returns 是否在内（含相等）。
+ */
+export function isInside(directory, target) {
+  const key = value => String(value).replace(/[\\/]+/gu, sep).replace(/[\\/]+$/u, '').toLowerCase()
+  const root = key(directory)
+  const value = key(target)
+  return value === root || value.startsWith(`${root}${sep}`)
+}
+
+/**
+ * 在工具参数里找第一个逃出工作区的路径。
+ *
+ * 相对路径按工作区解析（所以天然在内）；绝对路径与 `..` 逃逸会被抓出来。
+ * 参数缺席（如 `glob` 不给 `path`）表示"默认工作区"，直接放行。
+ * @param args - 工具调用的参数对象。
+ * @param workspaceDir - 允许的根目录。
+ * @returns `{ key, value }`，或 undefined。
+ */
+export function findEscapingPath(args, workspaceDir) {
+  if (args === null || typeof args !== 'object') return undefined
+  for (const key of PATH_ARGUMENTS) {
+    const value = args[key]
+    if (typeof value !== 'string' || value.trim().length === 0) continue
+    const raw = value.trim()
+    if (!isInside(workspaceDir, resolvePath(workspaceDir, raw))) return { key, value: raw }
+  }
+  return undefined
+}
+
+/**
+ * 为一个档位构造同步 guard。
+ *
+ * 返回 undefined = 放行；返回字符串 = 拒绝，字符串就是给模型看的原因（要能指导它下一步怎么做，
+ * 而不是只说"不行"）。
+ * @param tier - 档定义。
+ * @param workspaceDir - 该聊天的工作区（`paths: workspace` 时的边界）。
+ * @returns 供 `ctx.tools.guard()` 使用。
+ */
+export function buildTierGuard(tier, workspaceDir) {
+  // 拿到一份残缺的档定义时，按 guest 处理（限制是安全方向）而不是放行。
+  const active = tier !== null && typeof tier === 'object' ? tier : normalizeTier('guest')
+  const allowed = active.allow === null || active.allow === undefined ? null : new Set(active.allow)
+  const denied = new Set(active.deny ?? [])
+  return (execution) => {
+    const name = String(execution?.name ?? '')
+    if (name.length === 0) return undefined
+    if (denied.has(name)) {
+      return `当前权限档（${active.name}）不允许使用 ${name}。`
+    }
+    if (allowed !== null && !allowed.has(name)) {
+      return `当前权限档（${active.name}）没有 ${name} 工具的权限；可用的是：${[...allowed].join(', ')}。`
+    }
+    if (active.paths === 'workspace') {
+      const escaped = findEscapingPath(execution?.arguments, workspaceDir)
+      if (escaped !== undefined) {
+        return `当前权限档（${active.name}）只能在自己的工作区 ${workspaceDir} 内操作，`
+          + `参数 ${escaped.key}=${escaped.value} 落在工作区之外。`
+      }
+    }
+    return undefined
+  }
+}
+
+/**
+ * 档位的一句话摘要，给命令与设置页用。
+ * @param tier - 档定义。
+ * @returns 摘要文本。
+ */
+export function describeTier(tier) {
+  // 容错：快照/命令不该因为一份残缺的档定义整块崩掉（单测里手改 config 就撞到过）。
+  if (tier === undefined || tier === null) return '（未解析）'
+  const paths = typeof tier.paths === 'string' ? tier.paths : '?'
+  if (tier.allow === null || tier.allow === undefined) return `paths=${paths}，工具不裁剪`
+  const count = Array.isArray(tier.allow) ? tier.allow.length : 0
+  return `paths=${paths}，可用 ${count} 个工具`
+}

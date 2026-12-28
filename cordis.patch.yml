@@ -1,0 +1,61 @@
+# QQ 官方机器人 API v2 接入（默认不启用）。
+#
+# 启用前先准备凭据：推荐存进凭据服务的 QQ_BOT_APP_ID / QQ_BOT_CLIENT_SECRET。
+# 凭据名本身就是「叠加进程环境 / provider 存储 / .env 文件」的一层引用，所以同名环境变量
+# 也算配好了；也可以直接写在 config.appId / config.clientSecret，但那样会落进 profile 的 patch 文件。
+#
+# r20 的隔离模型（让每个 QQ 用户互不相关）：
+#   1. 一个 QQ 聊天 = 一个 DSH 会话（id 形如 qqbot-c2c-<openid>）—— r20 之前就有；
+#   2. 一个聊天 = 一个工作区目录（perChatWorkspace），于是各自的 .dsh/WORKING.md 项目记忆、
+#      AGENTS.md 与文件都互不可见 —— 这才是"不串"的关键；
+#   3. 一个聊天 = 一个权限档（permissions），在这个会话自己的 agent 作用域里强制。
+# 工作区变了（刚开启 perChatWorkspace、或改了 workspaceRoot）时，老会话会在下一条消息时
+# 自动换到全新一代会话并在回复开头说明（cwd 写死在会话记录里，只能换代）。
+#
+# 未授权的发送者会拿到一个配对码，用 /qq approve <code> 放行。
+#
+# r28 的 QQ 侧命令：在 QQ 聊天里敲 /help /status /new /model /think /stop，由桥接核心就地处理，
+# **不进模型**（所以又快又不烧 token）。改动类命令（/new /model /think /stop）只对 owner 档开放；
+# 运维类命令（allow / revoke / approve / bind）仍只在 DSH 侧的 /qq。
+#
+# r30 的出站图片：模型在回复里**独占一行**写 `[[img: 相对路径]]`，桥接把标记剥掉、把那个
+# 文件按分片上传（upload_prepare → PUT 分片 → upload_part_finish → files 合并）拿到
+# file_info，再用 msg_type 7 的富媒体消息发出去。走分片而不是 URL 直传，是因为本地文件
+# 没有公网地址；路径必须是**这个聊天工作区内**的文件，越界一律拒绝。
+- insert:
+    - id: qq-bridge
+      name: 'qq-bridge'
+      # 全部键与默认值的权威定义是插件里的 `export const Config`（native Schemastery）：一行也可以
+      # 完全不带 config。完整投影可用 `cordis_inspect_query {provider:'Config', method:'listConfigs',
+      # input:{name:'qq-bridge'}}` 查看，README 也有一张完整键表。这里只列常用键：
+      # config:
+      #   enabled: false              # 打开才会连 gateway
+      #   allowFrom: []               # QQ openid 白名单，'*' 表示全放行
+      #   perChatWorkspace: true      # 每个聊天一个独立工作区目录（默认 false = 全部共用 workspacePath）
+      #   workspaceRoot: C:\workspace-qq    # 每聊天工作区落在 <root>/<kind>-<id>（默认取 workspacePath）
+      #   workspacePath: C:\workspace-qq    # 共用模式下的唯一工作目录，也是 workspaceRoot 的兜底
+      #   attachToWorkspace: true     # 挂进它的工作区，好出现在侧边栏；每聊天模式下会为每个目录登记一个项目
+      #   permissions:
+      #     defaultTier: guest        # 没在 users 里列出的聊天用哪档：owner / guest / readonly
+      #     users:
+      #       "c2c:<openid>": owner   # 键可以写完整聊天键，也可以直接写 openid
+      #       "group:<群id>": guest
+      #     tiers:                    # 覆盖内置档位的字段（只写你要改的那几个）
+      #       guest: { paths: workspace, allow: [read, glob, grep, web_search, web_fetch] }
+      #       intern: { paths: workspace, allow: [read] }   # 也可以定义自己的档名
+      #   markdown: false             # 机器人开了 markdown 能力才设 true
+      #   pairing: true               # 未授权用户给配对码；false 则直接拒绝
+      #   pairingTtlMs: 3600000       # 配对码有效期
+      #   pairingRateLimitMs: 600000  # 同一发送者重复索要配对码的最小间隔
+      #   provider: ollam-cloud       # 给 QQ 会话绑定的模型路由；省略则用默认模型
+      #   model: deepseek-v4.1-flash
+      #   agentPreset: standard       # QQ 会话挂哪个 agent 预设；省略则用注册表的默认预设
+      #   attachments: true           # 图片附件进用户消息
+      #   maxImageBytes: 8388608      # 单张图片下载上限
+      #   images: true                # 允许 [[img: 相对路径]] 把工作区里的文件发到 QQ（r30）
+      #   maxMediaBytes: 20971520     # 出站单个文件的上限；超过就不上传（r30）
+      #   replyTimeoutMs: 600000      # 等一轮回复的上限（默认 10 分钟；QQ 被动回复窗口 5 分钟由分段补发兜底）
+      #   stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 }  # 长回合实时分段发 QQ（r31）
+      #   interruptOnInbound: true    # 上一轮还在跑时，新消息先 cancel 旧回合再排队（r31）
+      #   credentialRefs: { appId: QQ_BOT_APP_ID, clientSecret: QQ_BOT_CLIENT_SECRET }
+      #   dshHome: C:\Users\tester\.dsh   # 状态文件 <dshHome>/qq-bridge/state.json 的位置（默认 DSH_HOME 或 ~/.dsh）

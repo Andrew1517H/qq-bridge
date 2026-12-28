@@ -1,0 +1,1808 @@
+// @ts-nocheck — legacy plugin code migrated from JavaScript; typed API wrappers live in src/core.
+/**
+ * 桥接核心（r20）：把一条入站 QQ 消息走完 身份 → 鉴权 → **租户解析** → 会话映射 → 跑轮次 → 投递。
+ *
+ * 这个模块是 r19 从 r18 的 `index.js` 里搬出来的：官方规范（`references/host-plugin.md`
+ * 「Host plugin export forms」）要求入口模块不要和实现类混用，入口只留 `apply` + `Config`。
+ * 这里只被 `index.js` 与 `tests/*.mjs` 引用；协议细节在 `qq-protocol.js` / `qq-onboard.js`，
+ * 那两个文件不认识 DSH。
+ *
+ * 关键决定：
+ * - **一个聊天 = 一个 DSH 会话**，会话 id 由聊天键确定（`qqbot-c2c-<openid>`），重启后能 resume 回同一段上下文。
+ * - **一个聊天 = 一个工作区 + 一个权限档**（r20 新增，见 `tenancy.js`）：工作区目录从聊天键派生，
+ *   权限档在这个会话**自己的 agent 作用域**里用 guard 强制；工作区变了就换代搬过去。
+ * - **入站消息按 source.kind = 'user' 进入会话**：QQ 那头真的是人在打字，应当被当成用户消息。
+ * - **回复从持久事件里取**：监听 `session/event` 的 `assistant/message`，拿这一段回合最后一条有文本的消息。
+ * - **同一个聊天串行**：一次只跑一轮，排队后续消息，避免并发回合互相踩。
+ * - **出站图片（r30）**：模型在回复里单独占一行写 `[[img: 相对路径]]`，桥接把标记剥掉、
+ *   把文件按分片上传发成富媒体消息。为什么用标记而不是工具：工具的注册面在 host 组合里，
+ *   而这条路径只需要回复文本，标记不引入任何新的挂载点，也不受「老会话补不上新工具」影响。
+ */
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { IMAGE_SOFT_LIMIT, QqBotClient, mediaTypeFor } from './qq-protocol.js'
+import { createBindTask, pollBindResult, decryptSecret, BindStatus } from './qq-onboard.js'
+import {
+  BOT_COMMANDS,
+  executeBotCommand,
+  looksLikeCommandName,
+  parseBotCommand,
+  unknownCommandHint,
+} from './qq-commands.js'
+import {
+  buildTierGuard,
+  describeTier,
+  HIDDEN_GLOBAL_TOOLS,
+  tierForChat,
+  workspaceDirFor as deriveWorkspaceDir,
+  workspaceReadme,
+} from './tenancy.js'
+
+/** 配对码字母表（去掉了 0/O/1/I）。 */
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const CODE_LENGTH = 8
+
+/**
+ * 一次聊天最多连着换几代会话。
+ *
+ * 换代只有一条触发路径：`turn/end` 的 `reason.kind === 'blocked'`（被归档闸门拦下，见
+ * {@link QqBridge#runTurn}）。用户可能连着归档过好几代，所以一路换下去；这个上限只用来
+ * 防止状态被人为搞坏时无限换代，不是预期路径。
+ */
+const MAX_GENERATION_REFRESH = 8
+
+/**
+ * 原子写一个文件。
+ * @param path - 目标文件。
+ * @param content - 完整文本。
+ */
+async function writeAtomic(path, content) {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.tmp-${process.pid}-${Date.now()}`
+  await writeFile(temporary, content, 'utf8')
+  await rename(temporary, path)
+}
+
+/**
+ * 生成一个配对码。
+ * @param length - 码长。
+ * @returns 大写码。
+ */
+function makeCode(length = CODE_LENGTH) {
+  const bytes = new Uint8Array(length)
+  globalThis.crypto.getRandomValues(bytes)
+  let code = ''
+  for (const byte of bytes) code += CODE_ALPHABET[byte % CODE_ALPHABET.length]
+  return code
+}
+
+/** 干跑模式用的夹具图片：一个合法的 1×1 PNG。 */
+const SIMULATED_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+)
+
+/**
+ * 出站媒体标记：**整行**只有一个 `[[img: 路径]]`（也认 `image` / `图片`）。
+ *
+ * 刻意要求独占一行：模型在正文里顺嘴写一句"我画了张 [[img: x]] 给你"时，不应
+ * 触发上传——那种情况更可能是它在描述而非指定附件，误触发会往群里发错东西。
+ */
+const MEDIA_MARKER = /^\s*\[\[\s*(?:img|image|图片)\s*[:：]\s*(.+?)\s*\]\]\s*$/u
+
+/** 一条回复里最多认几个媒体标记：防一次回复把几十个文件怼进群里。 */
+const MAX_MEDIA_PER_REPLY = 5
+
+/**
+ * 分段发送时一段增量至少多少字才值得发一条新消息（r31）。
+ *
+ * 太短的片段（「好的，让我」）发出去是噪音，所以攒够字数再说；快速回合根本不会触发这里。
+ */
+const STREAM_MIN_CHARS = 120
+
+/**
+ * 把回复里的媒体标记剥出来。
+ *
+ * 纯函数，方便单测：**不认识 DSH、不认识 QQ**，只做文本 ↔ 路径列表的转换。
+ * @param text - 模型这一轮的完整回复。
+ * @returns `{ text, paths }`；`text` 是剥掉标记后的正文（顺带压缩多余空行），
+ *   `paths` 是按出现顺序去重、且不超过 {@link MAX_MEDIA_PER_REPLY} 的路径。
+ */
+export function extractMediaMarkers(text) {
+  const kept = []
+  const paths = []
+  for (const line of String(text ?? '').split('\n')) {
+    const matched = MEDIA_MARKER.exec(line)
+    if (matched === null) {
+      kept.push(line)
+      continue
+    }
+    const path = matched[1].trim()
+    if (path.length > 0 && !paths.includes(path)) paths.push(path)
+  }
+  return {
+    text: kept.join('\n').replace(/\n{3,}/gu, '\n\n').trim(),
+    paths: paths.slice(0, MAX_MEDIA_PER_REPLY),
+  }
+}
+
+/**
+ * 看一段附件的声明类型像不像图片。
+ *
+ * QQ 有时只给笼统的 `image`，所以这里只做「值不值得尝试下载」的粗筛；真正的
+ * 媒体类型由响应头决定（见 `QqBridge#buildContent`）。
+ * @param contentType - 附件声明的 content_type。
+ * @returns 是否值得尝试。
+ */
+function declaredLooksLikeImage(contentType) {
+  const value = String(contentType ?? '').toLowerCase().split(';')[0].trim()
+  return value.startsWith('image') || value === 'pic' || value === 'picture'
+}
+
+/**
+ * 从 URL 后缀猜图片类型。
+ * @param url - 附件 URL。
+ * @param supported - 允许的媒体类型。
+ * @returns 支持的媒体类型，或 undefined。
+ */
+function guessImageMediaType(url, supported) {
+  const clean = String(url ?? '').split('?')[0].toLowerCase()
+  const table = [
+    ['.png', 'image/png'],
+    ['.jpg', 'image/jpeg'],
+    ['.jpeg', 'image/jpeg'],
+    ['.webp', 'image/webp'],
+    ['.gif', 'image/gif'],
+  ]
+  for (const [suffix, media] of table) {
+    if (clean.endsWith(suffix) && supported.includes(media)) return media
+  }
+  return undefined
+}
+
+/**
+ * 桥接核心。
+ *
+ * 规范依据：本模块**不是**插件入口（入口是 `index.js` 的 `apply`），这个类也不是 default
+ * export；`index.js` 再导出它一次，只为让 `tests/*.mjs` 能直接构造它（构造即状态机，不需要
+ * 真的激活插件）。
+ */
+export class QqBridge {
+  /**
+   * @param ctx - 插件上下文。
+   * @param config - 解析后的配置。
+   * @param report - 非致命失败上报。
+   */
+  constructor(ctx, config, report) {
+    this.ctx = ctx
+    this.config = config
+    this.report = report
+    this.client = null
+    this.queues = new Map()
+    this.latestReply = new Map()
+    /**
+     * 正在跑的回合的「实时分段发送」状态（r31）：sessionId → { turnStart, messages, sentLen,
+     * firstSent, lastSentAt, sending, message }。回合一结束（正常 flush / 超时 / 抛错）就删掉，
+     * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
+     */
+    this.streaming = new Map()
+    this.state = { allow: [], pending: {}, chats: {}, generations: {} }
+    this.statePath = join(config.dshHome, 'qq-bridge', 'state.json')
+    this.lastError = null
+    this.lastTurn = null
+    this.credentialsInfo = null
+    this.bind = null
+    this.presetResolved = undefined
+    this.presetError = null
+    this.attachFailed = new Set()
+    this.attached = new Set()
+    this.workspaceName = null
+    /** 已经为哪个目录报告过「没有对应 workspace」，避免每轮刷同一条日志。 */
+    this.workspaceWarned = null
+    /** 已经报过档位的聊天（聊天键 → 档名）：建会话时应用一次即可，不必每次刷日志。 */
+    this.tierNotices = new Map()
+    this.simulated = []
+    /** QQ 侧命令的计数与最后一条（设置页/快照可见，用来判断命令是不是真的没被识别）。 */
+    this.commandCount = 0
+    this.lastCommand = null
+    /** 模型目录的缓存（`/model`、`/think` 共用，见 `qq-commands.js` 的 TTL）。 */
+    this.commandCatalog = null
+  }
+
+  /** 从磁盘载入白名单、待批配对码、聊天→会话映射。 */
+  async load() {
+    try {
+      const raw = await readFile(this.statePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      this.state = {
+        allow: Array.isArray(parsed?.allow) ? parsed.allow.map(String) : [],
+        pending: parsed?.pending !== null && typeof parsed?.pending === 'object' ? parsed.pending : {},
+        chats: parsed?.chats !== null && typeof parsed?.chats === 'object' ? parsed.chats : {},
+        generations: parsed?.generations !== null && typeof parsed?.generations === 'object' ? parsed.generations : {},
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
+    }
+  }
+
+  /** 把当前状态原子写回磁盘。 */
+  async save() {
+    await writeAtomic(this.statePath, `${JSON.stringify(this.state, null, 2)}\n`)
+  }
+
+  /** 过期清理：配对码超时即失效。 */
+  prunePending() {
+    const now = Date.now()
+    let changed = false
+    for (const [code, entry] of Object.entries(this.state.pending)) {
+      if (now - Number(entry?.at ?? 0) > this.config.pairingTtlMs) {
+        delete this.state.pending[code]
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /**
+   * 判定一个发送者是否有权使用这个机器人。
+   * @param userId - QQ openid。
+   * @returns 是否放行。
+   */
+  isAllowed(userId) {
+    if (this.config.allowFrom.includes('*')) return true
+    return this.config.allowFrom.includes(userId) || this.state.allow.includes(userId)
+  }
+
+  /**
+   * 给未授权用户发配对码（带速率限制）。
+   * @param message - 归一化入站消息。
+   * @returns 实际发出的提示文本，或 null（被限流）。
+   */
+  async offerPairing(message) {
+    this.prunePending()
+    const now = Date.now()
+    const existing = Object.entries(this.state.pending)
+      .find(([, entry]) => entry?.userId === message.userId)
+    if (existing !== undefined) {
+      const [code, entry] = existing
+      if (now - Number(entry.at ?? 0) < this.config.pairingRateLimitMs) return null
+      delete this.state.pending[code]
+    }
+    const code = makeCode()
+    this.state.pending[code] = {
+      userId: message.userId,
+      kind: message.kind,
+      chatId: message.chatId,
+      at: now,
+    }
+    await this.save()
+    return `你还没有被授权使用这个机器人。配对码：${code}\n请在 DSH 里执行 /qq approve ${code} 完成授权。`
+  }
+
+  /**
+   * 处理一条入站消息。
+   * @param message - 协议层归一化后的消息。
+   * @returns 处理结果摘要。
+   */
+  async handleInbound(message) {
+    // 纯附件消息**不能**在这里丢掉：QQ 的图片/文件消息 `content` 为空、内容全在 `attachments` 里，
+    // 把这个早退放在附件处理之前，会让「发一张不带文字的饭图」静默消失（r25 的真实故障；
+    // 现象是 messagesSeen 涨而 messagesSent 不涨、会话里一条用户回合都没有）。
+    const attachments = Array.isArray(message.attachments) ? message.attachments : []
+    const deliversSomething = message.text.trim().length > 0
+      || (this.config.attachments === true && attachments.length > 0)
+    if (!deliversSomething) return { outcome: 'empty' }
+    if (!this.isAllowed(message.userId)) {
+      if (!this.config.pairing) return { outcome: 'denied' }
+      const notice = await this.offerPairing(message)
+      if (notice === null) return { outcome: 'pairing-rate-limited' }
+      await this.deliver(message, notice)
+      return { outcome: 'pairing-offered' }
+    }
+    // QQ 侧命令（见 `qq-commands.js`）：白名单内的命令在这里就地处理，**不进队列、不进模型**。
+    // 放在入队之前是刻意的——`/stop` 只有在"这一轮还在跑"时才有意义，若排进同聊天的队列，
+    // 它得等那一轮跑完才被处理，那时已经没有可打断的东西了。
+    if (await this.maybeBotCommand(message)) return { outcome: 'command' }
+    const key = `${message.kind}:${message.chatId}`
+    const queue = this.queues.get(key) ?? { items: [], running: false }
+    this.queues.set(key, queue)
+    queue.items.push(message)
+    if (queue.running) {
+      // 上一轮还在跑：先试着打断它（interruptOnInbound 开启且该会话确有进行中回合时），
+      // 让新消息尽快顶上，而不是让用户对着旧回合干等到底。
+      this.interruptActiveTurn(key)
+      return { outcome: 'queued', depth: queue.items.length }
+    }
+    queue.running = true
+    try {
+      while (queue.items.length > 0) {
+        const next = queue.items.shift()
+        await this.runTurn(next)
+      }
+    } finally {
+      queue.running = false
+    }
+    return { outcome: 'handled' }
+  }
+
+  /** 这个聊天当前有没有在跑的回合（`/new`、`/stop`、`/status` 都读它）。 */
+  isBusy(key) {
+    const queue = this.queues.get(key)
+    return queue !== undefined && queue.running === true
+  }
+
+  /**
+   * 新消息入队时上一轮还在跑（r31）：如果这个聊天的会话此刻确有回合在进行
+   * （`this.streaming` 里有记录——runTurnOnce 一投递就建、一结束就清），用
+   * `sessionController.cancel` 把它打断，长回合不再挡住用户的下一句话。
+   *
+   * 刻意不碰队列与状态：cancel 只是「不要再往下生成」，旧回合的收尾（flush / 超时 / 报错）
+   * 仍由 runTurnOnce 自己走完。打断不到（没在跑 / 服务缺失 / 配置关闭）就静默跳过。
+   * @param key - 聊天键 `kind:chatId`。
+   */
+  interruptActiveTurn(key) {
+    if (this.config.interruptOnInbound !== true) return
+    const mapped = this.state.chats[key]
+    const sessionId = typeof mapped?.sessionId === 'string' ? mapped.sessionId : null
+    if (sessionId === null || !this.streaming.has(sessionId)) return
+    const controller = this.ctx.get('sessionController')
+    if (controller === undefined || typeof controller.cancel !== 'function') return
+    try {
+      controller.cancel({ sessionId })
+    } catch (error) {
+      this.report(`打断 QQ 会话 ${sessionId} 的进行中回合失败`, error)
+    }
+  }
+
+  /**
+   * 试试把这条消息当成 QQ 侧命令处理。
+   *
+   * 三条判定，顺序即安全边界：
+   * 1. **只认白名单**：不在 `BOT_COMMANDS` 里的名字不执行；若它长得像个命令（ASCII 名），
+   *    按 `commands.unknown` 决定回一句提示还是照旧喂模型——`/modle` 该回提示，
+   *    `/谢谢`、`/今天练什么` 该喂模型（那是正常聊天）。
+   * 2. **改动类命令只给 owner**：guest / readonly 档能用的只有 `mutation: false` 的命令
+   *    （`/help`、`/status`），是否给它们由 `commands.guest` 决定。
+   * 3. **命令永远不进模型**：处理完直接 `deliver()` 一条文本返回 true，调用方据此提前返回。
+   * @param message - 归一化入站消息。
+   * @returns 是否已由命令路径处理完。
+   */
+  async maybeBotCommand(message) {
+    const settings = this.config.commands
+    if (settings === undefined || settings === null || settings.enabled !== true) return false
+    const command = parseBotCommand(message.text)
+    if (command === null) return false
+    const definition = BOT_COMMANDS[command.name]
+    if (definition === undefined) {
+      if (settings.unknown !== 'hint' || !looksLikeCommandName(command.name)) return false
+      await this.deliver(message, unknownCommandHint(command.name))
+      this.noteCommand(command.name, 'unknown')
+      return true
+    }
+    const chat = this.chatContext(message)
+    if (definition.mutation === true && chat.tierName !== 'owner') {
+      await this.deliver(message, `/${command.name} 只对主人档开放，当前档位是 ${chat.tierName}。`)
+      this.noteCommand(command.name, 'denied')
+      return true
+    }
+    if (definition.mutation !== true && settings.guest !== true && chat.tierName !== 'owner') {
+      return false
+    }
+    let reply
+    let outcome = 'ok'
+    try {
+      reply = await executeBotCommand({ bridge: this, message, chat, command })
+    } catch (error) {
+      outcome = 'error'
+      this.report(`QQ 命令 /${command.name} 执行失败`, error)
+      reply = `/${command.name} 执行失败：${error instanceof Error ? error.message : String(error)}`
+    }
+    await this.deliver(message, reply)
+    this.noteCommand(command.name, outcome)
+    return true
+  }
+
+  /** 记一条命令（快照与设置页看得到，用来排查"命令没被识别"）。 */
+  noteCommand(name, outcome) {
+    this.commandCount += 1
+    this.lastCommand = { name, outcome, at: Date.now() }
+  }
+
+  /** 用协议层把文本送到这条消息来的那个聊天。 */
+  async deliver(message, text) {
+    if (this.client === null) return { ok: false, error: '未连接' }
+    return await this.client.send({
+      kind: message.kind,
+      chatId: message.chatId,
+      text,
+      replyTo: message.messageId,
+    })
+  }
+
+  /**
+   * 把一个模型给的路径解析成**这个聊天工作区内**的真实文件路径。
+   *
+   * 越界一律拒绝：模型完全可能写出 `/etc/passwd`、`../../.credentials.yaml` 或者一个
+   * 绝对路径，而这条路径的终点是把文件**发到群里**——那等于把宿主机的任意文件外泄。
+   * 所以判据是「规范化之后仍在工作区内」，而不是看字符串里有没有 `..`（软链接、大小写、
+   * 混合分隔符都能绕过字符串检查）。
+   * @param dir - 这个聊天的工作区目录。
+   * @param raw - 模型写的原始路径。
+   * @returns `{ path }` 或 `{ error }`。
+   */
+  resolveMediaPath(dir, raw) {
+    const cleaned = String(raw ?? '').trim().replace(/^["'`]|["'`]$/gu, '').trim()
+    if (cleaned.length === 0) return { error: '路径为空' }
+    const root = resolve(dir)
+    const absolute = isAbsolute(cleaned) ? resolve(cleaned) : resolve(root, cleaned)
+    if (absolute !== root && !absolute.startsWith(root + sep)) return { error: '路径在工作区之外' }
+    return { path: absolute }
+  }
+
+  /**
+   * 把一批本地文件发成 QQ 富媒体消息。
+   *
+   * 顺序是「逐个文件：读 → 判类型 → 分片上传 → msg_type 7」，一个文件失败不影响其余文件。
+   * 全部失败时补一句人话（不投技术细节）：模型那头已经说了"给你看图"，图却没到，
+   * 静默比报错更糟——用户只会以为机器人卡住了。
+   * @param message - 归一化入站消息（决定发到哪个聊天、被动回复的 msg_id）。
+   * @param dir - 这个聊天的工作区目录。
+   * @param paths - 模型给的文件路径。
+   * @returns `{ requested, sent, failed, errors }`。
+   */
+  async deliverMedia(message, dir, paths) {
+    const result = { requested: paths.length, sent: 0, failed: 0, errors: [] }
+    if (this.client === null) {
+      result.failed = paths.length
+      result.errors.push('未连接')
+      return result
+    }
+    const limit = Number(this.config.maxMediaBytes) > 0 ? Number(this.config.maxMediaBytes) : IMAGE_SOFT_LIMIT
+    for (const raw of paths) {
+      try {
+        const resolved = this.resolveMediaPath(dir, raw)
+        if (resolved.error !== undefined) throw new Error(resolved.error)
+        const info = await stat(resolved.path)
+        if (info.isFile() !== true) throw new Error('不是一个文件')
+        const imageLimit = Math.max(limit, IMAGE_SOFT_LIMIT)
+        const bytes = new Uint8Array(await readFile(resolved.path))
+        const media = mediaTypeFor(bytes)
+        if (bytes.byteLength > (media.fileType === 1 ? imageLimit : limit)) {
+          throw new Error(`${Math.round(bytes.byteLength / 1024 / 1024)}MB，超过上限`)
+        }
+        const uploaded = await this.client.uploadMedia(bytes, {
+          kind: message.kind,
+          chatId: message.chatId,
+          fileType: media.fileType,
+          fileName: basename(resolved.path),
+        })
+        const delivered = await this.client.sendMedia({
+          kind: message.kind,
+          chatId: message.chatId,
+          fileInfo: uploaded.fileInfo,
+          replyTo: message.messageId,
+        })
+        if (delivered.ok !== true) throw new Error(String(delivered.error ?? '发送被平台拒绝'))
+        result.sent += 1
+      } catch (error) {
+        result.failed += 1
+        const text = error instanceof Error ? error.message : String(error)
+        result.errors.push(`${raw}: ${text}`)
+        this.report(`QQ 出站媒体发送失败（${raw}）`, error)
+      }
+    }
+    if (result.failed > 0) {
+      await this.deliver(message, result.sent === 0
+        ? '（这张图没发出去，不是不给你看。）'
+        : `（还有 ${result.failed} 张没发出去。）`)
+    }
+    return result
+  }
+
+  /**
+   * 取得（或创建）这个聊天对应的 DSH 会话 id。
+   *
+   * 第一代用确定性的基础 id（万一状态文件丢了也还能 resume 回同一段上下文）；
+   * 「忘记」会把代号 +1，于是同一个聊天会得到一个**全新会话**——
+   * 这不只是语义问题：agent 预设只能在会话开始第一轮之前选定，所以只有新会话
+   * 才能带上工具（老会话补不上）。
+   * @param message - 归一化入站消息。
+   * @returns 会话 id。
+   */
+  sessionIdFor(message) {
+    const key = `${message.kind}:${message.chatId}`
+    const existing = this.state.chats[key]
+    if (existing !== undefined && typeof existing.sessionId === 'string') return existing.sessionId
+    // 冒号在 Windows 路径里非法，而会话 id 会变成目录名，所以只用短横线。
+    const base = `qqbot-${message.kind}-${message.chatId}`
+    const generation = Number(this.state.generations?.[key] ?? 0)
+    return generation > 0 ? `${base}-g${generation}` : base
+  }
+
+  /**
+   * 这个聊天的工作区目录。
+   *
+   * `perChatWorkspace` 关闭时就是共享的 `workspacePath`（r19 的行为）；开启后每个聊天一个
+   * 子目录 `<workspaceRoot>/<kind>-<id>`，目录名由聊天键派生（见 `tenancy.js` 的 `chatSlug`）。
+   * @param key - 聊天键，形如 `c2c:<openid>`。
+   * @returns 绝对路径。
+   */
+  chatWorkspaceDir(key) {
+    if (this.config.perChatWorkspace !== true) return this.config.workspacePath
+    return deriveWorkspaceDir(this.config.workspaceRoot, key)
+  }
+
+  /**
+   * 这个聊天的租户上下文：工作区目录 + 权限档。
+   * @param message - 归一化入站消息。
+   * @returns `{ key, dir, tierName, tier, matchedBy }`。
+   */
+  chatContext(message) {
+    const key = `${message.kind}:${message.chatId}`
+    const { tierName, tier, matchedBy } = tierForChat(this.config.permissions, key, message.userId)
+    // 这一档的会话该挂哪个 preset：档位自己指定优先，否则用插件的全局 `agentPreset`
+    // （为 undefined 时表示"注册表的默认预设"——那种情况没法比较，归一成 null）。
+    const preset = typeof tier.preset === 'string' && tier.preset.length > 0 ? tier.preset : this.config.agentPreset
+    return { key, dir: this.chatWorkspaceDir(key), tierName, tier, matchedBy, preset: preset ?? null }
+  }
+
+  /**
+   * 确保这个聊天的工作区目录存在，并放一份人读的归属说明。
+   *
+   * 说明文件刻意是 `README.md` 而不是 `AGENTS.md`：后者会被官方 agent-instructions 注入
+   * 该目录里的每一次请求，而这份内容只对人有用，进上下文是白耗 token。
+   * 失败不阻止这一轮——目录真建不出来时，会在建会话那一步以更清楚的方式失败。
+   * @param dir - 目标目录。
+   * @param key - 聊天键。
+   */
+  async ensureWorkspaceDir(dir, key) {
+    if (this.config.perChatWorkspace !== true) return
+    try {
+      await mkdir(dir, { recursive: true })
+    } catch (error) {
+      this.report(`创建 ${key} 的工作区目录 ${dir} 失败`, error)
+      return
+    }
+    const readme = join(dir, 'README.md')
+    try {
+      await readFile(readme, 'utf8')
+      return
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        this.report(`读取 ${dir} 的说明文件失败`, error)
+        return
+      }
+    }
+    try {
+      await writeFile(readme, workspaceReadme(key, dir, new Date().toISOString()), 'utf8')
+    } catch (error) {
+      this.report(`写 ${dir} 的说明文件失败`, error)
+    }
+  }
+
+  // r18 在这里有一个 `isArchived()`：读 `workspaceRegistry.archivedSessionIds` 预判
+  // 「这个会话被归档了 ⇒ 先换代再投递」。那个 getter **不在** workspaceRegistry 的公开方法
+  // 目录里（私有实现细节），所以 r19 删掉它，改用公开信号：`turn/end` 的
+  // `reason.kind === 'blocked'`。被归档的会话每一步都在 `agent/pre-step` 被归档闸门
+  // （`packages/api/session-controller/src/archived-session-gate.ts`）reject，整轮就以
+  // `blocked` 收尾且不产生任何 assistant 块。判据与换代都在 {@link QqBridge#runTurn}。
+
+  /**
+   * 取得活的 agent：先看注册表，再看持久化历史决定 resume 还是 create。
+   * @param sessionId - 会话 id。
+   * @returns agent 句柄。
+   */
+  /**
+   * 解析这个会话该用的模型路由。
+   *
+   * 程序化创建的 agent **必须**带上 agentOptions：web 人格模板里有 `{{model}}`，
+   * 没有 provider/model 时装配会直接失败（每一轮都以
+   * `prompt variable "{{model}}" has no value` 结束）。config 里可以显式指定，
+   * 否则用进程的默认模型选择。
+   *
+   * @returns AgentOptions，或 undefined。
+   */
+  resolveAgentOptions() {
+    const options = {}
+    if (this.config.provider !== undefined) options.provider = this.config.provider
+    if (this.config.model !== undefined) options.model = this.config.model
+    if (options.provider !== undefined && options.model !== undefined) return options
+    const service = this.ctx.get('agentDefaultModel')
+    let selection
+    try {
+      selection = service?.currentSelection?.()
+    } catch {
+      selection = undefined
+    }
+    if (selection !== null && typeof selection === 'object') {
+      if (options.provider === undefined && typeof selection.provider === 'string') options.provider = selection.provider
+      if (options.model === undefined && typeof selection.model === 'string') options.model = selection.model
+      if (typeof selection.reasoningEffort === 'string') options.reasoningEffort = selection.reasoningEffort
+    }
+    return options.provider === undefined && options.model === undefined ? undefined : options
+  }
+
+  /**
+   * 把这个会话挂进它 cwd 所属的 workspace。
+   *
+   * workspace 的成员关系是「会话记录里的 cwd 必须正好等于项目路径」，所以这里
+   * 只能挂那些用本插件的 `workspacePath` 建出来的会话；历史遗留（cwd 是别处）
+   * 的会话会挂失败，因此失败只报一次，不再每轮重试刷日志。
+   *
+   * 挂不上不影响使用：会话照常跑、照常收发，只是不出现在侧边栏的项目分组里。
+   * @param sessionId - 目标会话。
+   * @returns 是否已成为成员。
+   */
+  /**
+   * 把一条入站消息组装成用户消息的内容块。
+   *
+   * 文本之外，图片附件会被下载、存成 DSH 的持久图片，并以 `image` 块进入用户
+   * 消息——模型就真的能看见了，而不是只知道"对方发了一张图"。
+   *
+   * 媒体类型按**响应头**决定：QQ 常只给笼统的 `image`，靠声明类型猜会经常猜错。
+   * 任何一步失败都只记日志、退回纯文本，绝不因为附件把整条消息丢掉。
+   *
+   * @param message - 归一化入站消息。
+   * @param text - 已经处理好的文本（群聊带来源前缀）。
+   * @returns 内容块数组。
+   */
+  async buildContent(message, text) {
+    const blocks = text.length > 0 ? [{ type: 'text', text }] : []
+    const attachments = Array.isArray(message.attachments) ? message.attachments : []
+    // 入站附件的处理结果（r26）：跟着 lastTurn 进快照，设置页才看得出
+    // 「QQ 没给图」和「给了但没下来」的区别——r25 时这两种都只能靠猜。
+    const stats = { inbound: attachments.length, images: 0, skipped: 0, failed: 0 }
+    if (attachments.length === 0 || this.config.attachments !== true) return { blocks, stats }
+    const service = this.ctx.get('attachments')
+    const client = this.client
+    if (service === undefined || client === null || typeof client.download !== 'function') return blocks
+    const limits = service.imageLimits ?? {}
+    const supported = Array.isArray(limits.mediaTypes) && limits.mediaTypes.length > 0
+      ? limits.mediaTypes
+      : ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+    const maxImages = Number.isFinite(limits.maxImagesPerMessage) && limits.maxImagesPerMessage > 0
+      ? limits.maxImagesPerMessage
+      : 4
+    const inputs = []
+    const skipped = []
+    for (const attachment of attachments.slice(0, maxImages)) {
+      const url = String(attachment?.url ?? '')
+      const declared = String(attachment?.content_type ?? attachment?.contentType ?? '').toLowerCase()
+      if (url.length === 0) continue
+      if (!declaredLooksLikeImage(declared) && guessImageMediaType(url, supported) === undefined) {
+        skipped.push(attachment)
+        stats.skipped += 1
+        continue
+      }
+      try {
+        const downloaded = await client.download(url, { maxBytes: this.config.maxImageBytes })
+        const fromHeader = String(downloaded.contentType ?? '').toLowerCase().split(';')[0].trim()
+        const mediaType = supported.includes(fromHeader)
+          ? fromHeader
+          : fromHeader === 'image/jpg' && supported.includes('image/jpeg')
+            ? 'image/jpeg'
+            : supported.includes(declared)
+              ? declared
+              : guessImageMediaType(url, supported)
+        if (mediaType === undefined) {
+          skipped.push(attachment)
+          stats.skipped += 1
+          continue
+        }
+        inputs.push({ data: downloaded.bytes, mediaType, name: String(attachment?.filename ?? '') || undefined })
+      } catch (error) {
+        stats.failed += 1
+        this.report('下载 QQ 附件失败，这一张跳过', error)
+      }
+    }
+    if (inputs.length > 0) {
+      try {
+        const refs = await service.saveImages(inputs)
+        for (const ref of refs) blocks.push({ type: 'image', attachment: ref })
+        stats.images = refs.length
+      } catch (error) {
+        stats.failed += inputs.length
+        this.report('把 QQ 图片存成持久图片失败，这一轮只带文本', error)
+      }
+    }
+    if (skipped.length > 0) {
+      const names = skipped
+        .map(item => String(item?.filename ?? '') || String(item?.content_type ?? '附件'))
+        .join('、')
+      blocks.push({ type: 'text', text: `（对方还发来了非图片附件：${names}。当前只能处理图片，请告知用户。）` })
+    }
+    return { blocks, stats }
+  }
+
+  async attachSessionToWorkspace(sessionId, key, dir) {
+    if (this.config.attachToWorkspace !== true) return false
+    if (this.attachFailed.has(sessionId)) return false
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry === undefined || typeof registry.resolveByPath !== 'function') return false
+    try {
+      let workspace = await registry.resolveByPath(dir)
+      // 每聊天一个工作区：目录是刚建出来的，注册表里还没有它，所以补一次登记。
+      // 共享模式下**不创建**——那条路上的目录是用户自己选的项目，不该被插件凭空登记。
+      if (workspace === undefined && this.config.perChatWorkspace === true && typeof registry.create === 'function') {
+        const label = key.startsWith('group:') ? '群' : '私聊'
+        workspace = await registry.create(dir, `QQ ${label} ${key.split(':')[1]?.slice(0, 8) ?? ''}`)
+        this.report(`把 ${dir} 登记成工作区（QQ 聊天 ${key}）`)
+      }
+      if (workspace === undefined) {
+        if (this.workspaceWarned !== dir) {
+          this.workspaceWarned = dir
+          this.report(`没有与 ${dir} 对应的 workspace，QQ 会话不会出现在侧边栏（会话本身照常可用）`)
+        }
+        return false
+      }
+      await workspace.attachSession(sessionId)
+      this.workspaceName = workspace.title
+      this.attached.add(sessionId)
+      return true
+    } catch (error) {
+      this.attachFailed.add(sessionId)
+      this.report(`QQ 会话 ${sessionId} 挂进 workspace 失败，它不会出现在侧边栏（会话本身照常可用）`, error)
+      return false
+    }
+  }
+
+  /**
+   * 解析这个会话该用的 agent 预设。
+   *
+   * 这一步是 live 测试逼出来的：`ctx.agents.create()` 建出来的 agent **不带 web 预设**，
+   * 而 web 组合恰好把进程级的工具行都禁用了、改由预设按会话挂载——所以不给预设的话
+   * QQ 会话几乎没有任何工具（实测模型自己都说"我只有 memory 工具"）。
+   *
+   * config 可以显式指定；否则用预设注册表的默认值。
+   * @returns 预设 id，或 undefined（拿不到就按 DSH 的默认行为走）。
+   */
+  async resolveAgentPreset() {
+    if (this.config.agentPreset !== undefined) return this.config.agentPreset
+    if (this.presetResolved !== undefined) return this.presetResolved ?? undefined
+    const presets = this.ctx.get('agentPresets')
+    this.presetError = null
+    let resolved = null
+    if (presets === undefined) {
+      this.presetError = '这个 profile 没有 agentPresets 服务'
+    } else {
+      try {
+        const preset = await presets.resolve()
+        const id = preset?.id ?? preset?.name
+        if (typeof id === 'string' && id.length > 0) resolved = id
+        else this.presetError = `resolve() 返回的对象里没有 id：${JSON.stringify(preset).slice(0, 120)}`
+      } catch (error) {
+        this.presetError = `resolve() 失败：${error instanceof Error ? error.message : String(error)}`
+      }
+      // 兜底：从组合清单里挑默认的那个。两条路都失败时把原因留在状态里，
+      // 否则"会话没有工具"这种问题只能靠猜。
+      if (resolved === null && typeof presets.compositionInventory === 'function') {
+        try {
+          const inventory = await presets.compositionInventory()
+          const fallback = inventory.find(entry => entry.isDefault === true) ?? inventory[0]
+          if (typeof fallback?.id === 'string' && fallback.id.length > 0) {
+            resolved = fallback.id
+            this.presetError = `${this.presetError ?? 'resolve() 没给出默认预设'}；已改用 compositionInventory 里的 ${fallback.id}`
+          }
+        } catch (error) {
+          this.presetError = `${this.presetError ?? ''} / compositionInventory 也失败：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
+    }
+    this.presetResolved = resolved
+    if (resolved === null) this.report(`没能解析出 agent 预设，QQ 会话可能缺少工具：${this.presetError ?? '原因未知'}`)
+    return resolved ?? undefined
+  }
+
+  /**
+   * 让一个已存在（已发布）的会话用上目标预设。
+   *
+   * 这只是最后一招：`select` 要求「会话还没开始第一轮」，所以对已经聊过的会话
+   * 它必然失败。真正该做的是在 `setup` 里 `mount`——见 {@link presetSetup}。
+   * @param agent - 目标 agent。
+   * @param agentPreset - 目标预设 id。
+   */
+  async ensurePreset(agent, agentPreset) {
+    if (agentPreset === undefined) return
+    const presets = this.ctx.get('agentPresets')
+    if (presets === undefined || typeof presets.select !== 'function') return
+    try {
+      const current = typeof presets.composedPreset === 'function' ? presets.composedPreset(agent.ctx) : undefined
+      if (current === agentPreset) return
+      await presets.select(agent, agentPreset)
+      this.report(`QQ 会话 ${agent.id} 切到预设 ${agentPreset}（原来是 ${current ?? '无'}）`)
+    } catch {
+      // 已聊过的会话切不动，这是预期行为；新会话由 setup 里的 mount 负责。
+    }
+  }
+
+  /**
+   * 造一个在 agent setup 阶段挂预设的回调。
+   *
+   * **这是关键**：agent-loop 的工厂根本不看 `meta.agentPreset`（那个字段只是元数据，
+   * 给 session-controller 那类调用方读的），而 web 组合又把进程级的工具行全禁用了、
+   * 改由预设按会话挂载。所以不在这里 mount 的话，程序化创建的 QQ 会话**一个工具都没有**
+   * ——实测模型自己会说"我只有 memory 工具"。
+   * @param agentPreset - 目标预设 id。
+   * @param chat - 这个聊天的租户上下文（工作区与权限档）。
+   * @returns setup 回调，或 undefined。
+   */
+  presetSetup(agentPreset, chat) {
+    const presets = this.ctx.get('agentPresets')
+    // `chat.preset` 已经在 chatContext 里解析好（档位指定优先，其次本插件的全局 agentPreset）：
+    // 访客档挂的是不含 `agent-instructions` 的 preset，于是连全局 AGENTS.md 与记忆条目都看不到
+    // ——那是 guard 拦不住的一层（见 tenancy.js）。
+    const wanted = chat.preset ?? agentPreset
+    const mountable = wanted !== undefined
+      && presets !== undefined
+      && typeof presets.mount === 'function'
+    // 只有「没有预设可挂」且「这一档什么都不用强制」时，才是真的什么都不用做。
+    if (!mountable && !this.tierNeedsEnforcement(chat.tier)) return undefined
+    return async (agentCtx) => {
+      if (mountable) await presets.mount(agentCtx, wanted)
+      this.applyTier(agentCtx, chat)
+    }
+  }
+
+  /**
+   * 这一档是否需要注册任何东西（owner 档两样都不需要）。
+   * @param tier - 档定义。
+   * @returns 是否需要强制。
+   */
+  tierNeedsEnforcement(tier) {
+    if (tier === undefined || tier === null) return false
+    if (tier.paths === 'workspace') return true
+    if (tier.allow !== null && tier.allow !== undefined) return true
+    return (tier.deny ?? []).length > 0
+  }
+
+  /**
+   * 在一个 agent 自己的作用域里应用权限档。
+   *
+   * 这是 r20 隔离的第二半（第一半是工作区目录）：guard 注册在 `agentCtx` 上，所以只影响这个
+   * 会话——主会话、别的 QQ 聊天都不受影响。
+   *
+   * 为什么是 guard 而不是 `tools.restrict()`：契约里 restrict 只作用于**全局**工具
+   * （"scoped registrations remain visible"），而 QQ 会话的工具是 agent 预设按会话挂上去的、
+   * 属于作用域注册，restrict 看不见它们；guard 在执行管线里，对所有工具生效。另外 restrict
+   * 对**未知工具名会抛错**，配置里一个拼错的名字就能让 agent 建不起来，而 guard 不会。
+   * @param agentCtx - agent 自己的上下文（setup 回调收到的那个）。
+   * @param chat - 租户上下文。
+   */
+  applyTier(agentCtx, chat) {
+    if (!this.tierNeedsEnforcement(chat.tier)) return
+    const tools = agentCtx.get('tools')
+    if (tools === undefined || tools === null || typeof tools.guard !== 'function') {
+      this.report(`无法给 QQ 聊天 ${chat.key} 应用权限档 ${chat.tierName}：这个环境没有 tools 服务，该会话的工具没有被限制`)
+      return
+    }
+    agentCtx.effect(() => tools.guard(buildTierGuard(chat.tier, chat.dir)))
+    this.hideGlobalTools(agentCtx, tools, chat)
+    if (this.tierNotices.get(chat.key) !== chat.tierName) {
+      this.tierNotices.set(chat.key, chat.tierName)
+      this.report(`QQ 聊天 ${chat.key} 使用权限档 ${chat.tierName}（${describeTier(chat.tier)}；工作区 ${chat.dir}）`)
+    }
+  }
+
+  /**
+   * 把本档不该有的**全局**工具从工具列表里藏掉。
+   *
+   * guard 已经会拒绝它们的执行；藏起来是因为"挂在列表里却被拒"会让模型换参数再试一次，
+   * 白耗上下文与时间（r23 实测：访客自报"有 obsidian_read"，虽然一调就被拒）。
+   *
+   * 只有全局工具能这么藏，而且这恰好也是必须用 guard 做强制的原因：`tools.restrict()` 契约
+   * 明说 "scoped registrations remain visible"，而 preset 挂的工具是作用域注册——restrict
+   * 看不见它们（也就不可能用它来收紧 preset 给的工具）。
+   * @param agentCtx - agent 自己的上下文。
+   * @param tools - tools 服务。
+   * @param chat - 租户上下文。
+   */
+  hideGlobalTools(agentCtx, tools, chat) {
+    if (typeof tools.restrict !== 'function' || typeof tools.schemas !== 'function') return
+    let known
+    try {
+      // 不带 scope 就是**全局视图**，正好是 restrict 能管的那一片。
+      known = new Set((tools.schemas() ?? []).map(schema => String(schema?.name ?? '')))
+    } catch {
+      return
+    }
+    // 先取交集再交给 restrict：它对**未知工具名会整体抛错**（不是逐个跳过），
+    // 装了/卸了别的插件都不该让这一步失败。
+    const deny = HIDDEN_GLOBAL_TOOLS.filter(name => known.has(name))
+    if (deny.length === 0) return
+    try {
+      const dispose = tools.restrict({ deny })
+      agentCtx.effect(() => dispose)
+    } catch (error) {
+      this.report(`隐藏 ${chat.key} 的越权全局工具失败（guard 仍然会拒绝它们的执行）`, error)
+    }
+  }
+
+  async ensureAgent(sessionId, chat) {
+    const live = this.ctx.agents.get(sessionId)
+    if (live !== undefined) {
+      await this.ensurePreset(live, chat.preset ?? (await this.resolveAgentPreset()))
+      await this.attachSessionToWorkspace(sessionId, chat.key, chat.dir)
+      return { agent: live }
+    }
+    const agentOptions = this.resolveAgentOptions()
+    const agentPreset = await this.resolveAgentPreset()
+    // 目录必须先存在：注册表 create 会 stat 它，agents.create 也会把 cwd 写进会话头。
+    await this.ensureWorkspaceDir(chat.dir, chat.key)
+    const setup = this.presetSetup(agentPreset, chat)
+    // 不去猜任何会话记录/标题接口的存在性语义：先按「老聊天」resume 接上下文，
+    // 失败再按「新聊天」create。create 对已存在的会话会明确拒绝，所以这条路是自洽的。
+    try {
+      const handle = await this.ctx.agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions,
+        ...(setup === undefined ? {} : { setup }),
+      })
+      await this.attachSessionToWorkspace(sessionId, chat.key, chat.dir)
+      return { agent: handle.agent }
+    } catch {
+      const handle = await this.ctx.agents.create({
+        sessionId,
+        meta: {
+          // 这个聊天的私人工作区：它的项目记忆、AGENTS.md 与文件都不会与别的聊天共享。
+          cwd: chat.dir,
+          // 记进会话头，供别的调用方（如 GUI 重开该会话时）知道该挂哪个预设。
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+        },
+        agentOptions,
+        ...(setup === undefined ? {} : { setup }),
+      })
+      await this.attachSessionToWorkspace(sessionId, chat.key, chat.dir)
+      return { agent: handle.agent }
+    }
+  }
+
+  /**
+   * 映射里记的工作区，与现在该用的不一致？（决定要不要换代搬过去）
+   *
+   * 为什么必须换代：会话的 `cwd` 写在会话记录里，`resume` 改不了它。所以"换工作区"对已有
+   * 会话只有一条路——换一个全新会话。
+   * @param mapped - `state.chats[chatKey]`。
+   * @param chat - 当前租户上下文。
+   * @returns 是否需要换代迁移。
+   */
+  workspaceChanged(mapped, chat) {
+    const recorded = mapped?.workspace
+    if (typeof recorded === 'string') return recorded !== chat.dir
+    // r19 及以前没有这个字段：只有在开启「每聊天一个工作区」时才迁移，免得共享模式下
+    // 一个只是改了 workspacePath 的用户被无端换代（那本是"改配置只影响新会话"的旧语义）。
+    return this.config.perChatWorkspace === true
+  }
+
+  /**
+   * 映射里记的 preset 与现在该用的不一致？（决定要不要换代）
+   *
+   * 为什么这个也必须换代：agent 预设只能在**会话开始第一轮之前**选定，所以一个用 `standard`
+   * 出生的访客会话，即使档位后来指向了 `qq-guest`，它仍然带着全局 AGENTS.md（含记忆条目）。
+   * 不换代那层隔离就永远补不上——2026-09-29 实测：r23 上线后，早先建出来的群会话照样能看到
+   * 本机名与 tailnet 地址。
+   * @param mapped - `state.chats[chatKey]`。
+   * @param chat - 当前租户上下文（`preset` 已归一成 string | null）。
+   * @returns 是否需要换代。
+   */
+  presetChanged(mapped, chat) {
+    const wanted = chat.preset ?? null
+    const recorded = mapped?.preset
+    // 老记录（r25 以前）没有这个字段：只在"这一档确实指定了 preset"时才换代——
+    // 否则会给所有老会话平白来一次换代（owner 档就是没有 preset 的那种）。
+    if (recorded === undefined) return wanted !== null
+    return (recorded ?? null) !== wanted
+  }
+
+  /**
+   * 跑一轮：投递用户消息、等回合静止、把最后一段文本发回 QQ。
+   *
+   * **换代判据（r19 的改动）**：`turn/end` 的 `reason.kind === 'blocked'`。
+   * 被归档的会话跑不动——归档闸门会让每一步在 `agent/pre-step` 被 reject，整轮以 `blocked`
+   * 收尾、**不产生任何 assistant 块**，所以「被闸门拦下」只能从结束原因里认出来
+   * （`TurnEndReasonMap` 里明确有 `blocked`，见 `packages/core/session/src/types.ts`）。
+   * r18 是靠 `workspaceRegistry.archivedSessionIds` 预判的，那是私有成员；r19 删掉了它，
+   * 代价是从此「发往已归档会话的第一条消息」会先真的跑一轮、被拦下，然后才换代重跑。
+   *
+   * 换代时老会话**保持归档不动**——归档是用户在 GUI 里明确做的动作，不该被一条 QQ 消息
+   * 静默撤销。为什么是循环而不是只换一次：用户可能连着归档过好几代（比如手工归档了 g1、
+   * 又归档了基础会话），每一代都换下去，直到落到没被闸门拦下的那一代；上限
+   * （{@link MAX_GENERATION_REFRESH}）只防状态被人为搞坏时无限换代，不是预期路径。
+   *
+   * 拿不到 reason 的路径（等回合超时）保持原状：报告「没有产生文本回复、未发送」，
+   * 绝不让聊天静默。
+   * @param message - 归一化入站消息。
+   */
+  async runTurn(message) {
+    const chatKey = `${message.kind}:${message.chatId}`
+    const chat = this.chatContext(message)
+    const started = Date.now()
+    // 换代说明里说的是用户真正看到的那一段（第一代），不是中途路过的那些。
+    let refreshedFrom = null
+    // 租户迁移：这个聊天的工作区换过（刚开启 perChatWorkspace，或 workspaceRoot 改了），
+    // 而老会话的 cwd 写死在记录里，只能换代搬过去。
+    let workspaceMoved = null
+    // preset 变了也要换代：预设只能在会话第一轮之前选定，所以一个用 `standard` 出生的访客会话
+    // 即使档位后来指向 `qq-guest`，它仍然带着全局 AGENTS.md（含记忆条目）。
+    let presetMoved = null
+    for (let attempt = 0; attempt < MAX_GENERATION_REFRESH; attempt += 1) {
+      const mapped = this.state.chats[chatKey]
+      if (mapped !== undefined && (this.workspaceChanged(mapped, chat) || this.presetChanged(mapped, chat))) {
+        if (this.workspaceChanged(mapped, chat)) {
+          workspaceMoved = workspaceMoved ?? {
+            from: typeof mapped.workspace === 'string' ? mapped.workspace : null,
+            to: chat.dir,
+          }
+          this.report(`QQ 聊天 ${chatKey} 的工作区从 ${mapped.workspace ?? '(共享工作区)'} 换成 ${chat.dir}，换一个全新会话搬过去`)
+        } else {
+          presetMoved = presetMoved ?? { from: mapped.preset ?? null, to: chat.preset ?? null }
+          this.report(`QQ 聊天 ${chatKey} 的 preset 从 ${mapped.preset ?? '(默认)'} 换成 ${chat.preset ?? '(默认)'}，换一个全新会话搬过去`)
+        }
+        await this.forgetChat(chatKey, { detach: true })
+        continue
+      }
+      const sessionId = this.sessionIdFor(message)
+      const turn = await this.runTurnOnce(message, sessionId, chat)
+      // 处理阶段抛错的路径已在 runTurnOnce 里报告过；这里不静默失败，也不再重试。
+      if (turn === null) return
+      if (refreshedFrom === null && turn.endReason === 'blocked') refreshedFrom = sessionId
+      // 说明直接附在回复最前面：不额外发一条消息，少一次 API 调用、也少一个限流点。
+      const notices = []
+      if (workspaceMoved !== null) {
+        notices.push(`（已为这个聊天启用独立工作区 ${workspaceMoved.to}，这段对话从这里重新开始）`)
+      }
+      if (presetMoved !== null) {
+        notices.push('（这个聊天的会话配置已更新，这段对话从这里重新开始）')
+      }
+      if (refreshedFrom !== null) notices.push('（上一段会话已在 DSH 里归档，这是新开的一段）')
+      const outgoing = notices.length === 0 || typeof turn.reply !== 'string'
+        ? turn.reply
+        : `${notices.join('\n')}\n\n${turn.reply}`
+      // 出站媒体标记（r30）：先把标记从正文里剥出来再投递。顺序刻意是「正文先发、图后发」——
+      // 正文是这个回合的主交付物，不该被上传耗时拖住（群里的被动回复窗口只有 5 分钟）。
+      const marked = extractMediaMarkers(outgoing)
+      const replyText = marked.text
+      const mediaPaths = this.config.images === false ? [] : marked.paths
+      this.lastTurn = {
+        at: Date.now(),
+        sessionId,
+        kind: message.kind,
+        userId: message.userId,
+        elapsedMs: Date.now() - started,
+        settled: turn.settled,
+        // `turn/end` 的原因（`completed` / `blocked` / `error` …）；超时路径拿不到就是 null。
+        endReason: turn.endReason,
+        replied: typeof turn.reply === 'string' && turn.reply.length > 0,
+        // 非 null = 这一轮因为「老会话被归档」而换到了新会话（设置页能看到）。
+        refreshedFrom,
+        // 非 null = 这一轮因为「工作区变了」而换到了新会话（设置页能看到）。
+        workspaceMoved,
+        // 非 null = 这一轮因为「档位的 preset 变了」而换到了新会话（设置页能看到）。
+        presetMoved,
+        // 这一轮用的权限档与工作区，出问题时一眼看得出是哪个租户。
+        tier: chat.tierName,
+        workspace: chat.dir,
+        // 记真正要发出去的那份文本，设置页的预览才和 QQ 里看到的一致。
+        replyPreview: typeof replyText === 'string' ? replyText.slice(0, 200) : '',
+        // 入站附件的处理结果（r26）：inbound=QQ 给了几条、images=真进了上下文的、
+        // skipped=非图片或格式不支持、failed=下载或持久化失败。全 0 而用户说发了图
+        // ⇒ 问题在 QQ 那侧（没下发 attachments），不在桥里。
+        attachments: turn.attachments ?? null,
+        // 出站媒体的结果（r30）：requested=模型点了几个、sent=真发到聊天里的、failed=失败的、
+        // errors=失败原因（设置页可见）。这一轮没写标记就是 null。
+        media: null,
+      }
+      if (turn.endReason === 'blocked') {
+        // 这一轮注定没有文本（闸门拦下），所以不投递空回复，直接换代重跑：
+        // 投递空回复只会让 QQ 那头再收到一条、多一次限流机会。
+        await this.forgetChat(chatKey, { detach: false })
+        this.report(`QQ 聊天 ${chatKey} 的会话 ${sessionId} 被归档闸门拦下（turn/end reason=blocked），这一轮改在新会话 ${this.sessionIdFor(message)} 里重跑`)
+        continue
+      }
+      // 会话确定跑得动，才把映射写下来：免得把注定跑不动的（已归档）会话记成这个聊天的会话。
+      // `workspace` 与 `preset` 一并记下：下一轮靠它们判断该不该迁移。
+      const recorded = this.state.chats[chatKey]
+      if (recorded?.sessionId !== sessionId
+        || recorded?.workspace !== chat.dir
+        || (recorded?.preset ?? null) !== (chat.preset ?? null)) {
+        this.state.chats[chatKey] = {
+          sessionId,
+          createdAt: new Date().toISOString(),
+          workspace: chat.dir,
+          preset: chat.preset ?? null,
+        }
+        await this.save()
+      }
+      if (turn.streamed === true) {
+        // 分段已经实时发出去了：整段回复再 deliver 一次就是同一段话发两遍。
+        // 这里只补发换代提示（如果有），正文随最后一条分段已经到了。
+        if (notices.length > 0) await this.deliver(message, notices.join('\n'))
+        return
+      }
+      if (typeof turn.reply !== 'string' || turn.reply.length === 0) {
+        this.report(turn.settled === 'timeout'
+          ? `QQ 会话 ${sessionId} 等回合结束超时、也没有取到文本回复，未发送`
+          : `QQ 会话 ${sessionId} 这一轮没有产生文本回复，未发送（turn/end reason=${turn.endReason ?? '未提供'}）`)
+        return
+      }
+      const result = await this.deliver(message, replyText)
+      if (result?.ok !== true) {
+        this.report('发送回复到 QQ 失败', new Error(String(result?.error ?? 'unknown')))
+      } else {
+        this.lastError = null
+      }
+      if (mediaPaths.length > 0) {
+        // 失败由 deliverMedia 自己上报并补一句人话，这里只把结果记进快照。
+        this.lastTurn.media = await this.deliverMedia(message, chat.dir, mediaPaths)
+      }
+      return
+    }
+    // 换代次数用尽：绝不静默，把结论说清楚。
+    this.report(`QQ 聊天 ${chatKey} 连着 ${MAX_GENERATION_REFRESH} 代会话都被归档闸门拦下（turn/end reason=blocked），这一轮没有回复、未发送；请在 DSH 里取消归档，或用 /qq forget 手动换一个会话`)
+  }
+
+  /**
+   * 在一个指定会话里跑一轮：投递用户消息、等回合结束、取最后一段文本。
+   *
+   * 只负责「跑」，不做换代与投递决策（那是 {@link QqBridge#runTurn} 的事），
+   * 这样换代重跑就是再调一次它，不会把状态机逻辑复制两份。
+   * @param message - 归一化入站消息。
+   * @param sessionId - 这一轮跑在哪个会话里。
+   * @returns `{ reply, settled, endReason, streamed }`；`streamed` = 分段已经实时发出去了
+   *   （runTurn 据此跳过整段投递）；处理阶段出错时返回 null（错误已经报告过、也已向用户致歉）。
+   */
+  async runTurnOnce(message, sessionId, chat) {
+    try {
+      const { agent } = await this.ensureAgent(sessionId, chat ?? this.chatContext(message))
+      // 群里保留一点来源信息；私聊就是一对一，原文进。
+      const text = message.kind === 'group'
+        ? `【QQ 群消息 · 成员 ${message.userId}】\n${message.text}`
+        : message.text
+      const { blocks: content, stats } = await this.buildContent(message, text)
+      this.latestReply.delete(sessionId)
+      // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
+      this.streaming.set(sessionId, {
+        turnStart: Date.now(),
+        messages: new Map(),
+        sentLen: 0,
+        firstSent: false,
+        lastSentAt: 0,
+        sending: false,
+        message,
+      })
+      // 先挂上「这一轮结束」的等待，再投递：否则很快就结束的回合会被漏掉。
+      const settled = this.waitForTurnEnd(sessionId, this.config.replyTimeoutMs)
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content,
+        source: { kind: 'user' },
+      })
+      const end = await settled
+      if (end.settled === 'timeout') {
+        this.report(`QQ 会话 ${sessionId} 等回合结束超时，按当前已收到的内容投递`)
+      }
+      // 收尾分段：full = 攒下的全文（没发过分段时就是这段回复，交还正常投递路径）；
+      // streamed = 分段已经实时发出去，runTurn 不能再投递整段。
+      const { full, streamed } = this.flushStream(sessionId)
+      const reply = full ?? this.latestReply.get(sessionId)
+      this.latestReply.delete(sessionId)
+      return { reply, settled: end.settled, endReason: end.reason?.kind ?? null, attachments: stats, streamed }
+    } catch (error) {
+      this.streaming.delete(sessionId)
+      this.lastError = error instanceof Error ? error.message : String(error)
+      this.report('处理 QQ 消息失败', error)
+      await this.deliver(message, '抱歉，处理你这条消息时我这边出了点问题。').catch(() => {})
+      return null
+    }
+  }
+
+  /**
+   * 等「我这一轮」真正结束，并把结束原因一起带出来。
+   *
+   * 两个坑都踩过：
+   * 1. 不能用 `agent.whenIdle()`——刚投递时 agent 还是空闲的，它会立刻 resolve，
+   *    于是我们在回合开始前就去读回复。
+   * 2. 不能等任意一个 `turn/end`——resume 一个上次被打断的会话时，驱动器会先补一个
+   *    「闭合旧回合」的合成 `turn/end`，它排在 followup 之后、新回合之前。
+   *
+   * 所以判据是：followup 之后先看到 `turn/start`，再等与它**同号**的 `turn/end`。
+   * 合成闭合事件没有配对的 start，因此不会被误判。
+   *
+   * r19 起把 `turn/end` 的载荷 `{ turn, reason }` 里的 reason 一并带出去：
+   * `reason.kind === 'blocked'` 是「被归档闸门拦下」的唯一公开信号（判据见 runTurn）。
+   * 依据：`packages/core/session/src/types.ts` 的 `'turn/end': { turn: number; reason: TurnEndReason }`
+   * 与同一文件里 `TurnEndReasonMap` 的 `blocked: { kind: 'blocked' }`。
+   *
+   * @param sessionId - 目标会话。
+   * @param timeoutMs - 上限（QQ 被动回复窗口 5 分钟）。
+   * @returns `{ settled: 'turn-end' | 'timeout', reason: TurnEndReason | null }`。
+   */
+  waitForTurnEnd(sessionId, timeoutMs) {
+    return new Promise((resolveWait) => {
+      let timer = null
+      let started = null
+      const stop = this.ctx.on('session/event', (session, event) => {
+        if (session.id !== sessionId) return
+        const turn = Number(event?.data?.turn)
+        if (!Number.isInteger(turn)) return
+        if (event.type === 'turn/start') {
+          if (started === null) started = turn
+          return
+        }
+        if (event.type !== 'turn/end' || started === null || turn !== started) return
+        const reason = event?.data?.reason
+        finish({ settled: 'turn-end', reason: reason !== null && typeof reason === 'object' ? reason : null })
+      })
+      const finish = (outcome) => {
+        if (timer !== null) clearTimeout(timer)
+        stop()
+        resolveWait(outcome)
+      }
+      timer = setTimeout(() => finish({ settled: 'timeout', reason: null }), timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+    })
+  }
+
+  /**
+   * 监听两路事件：落库消息兜底，流帧分段（r31）。
+   *
+   * 1. `session/event` 的 `assistant/message`（落库后的完整消息）——照旧喂 `latestReply`，
+   *    这是分段关闭 / 快速回合的兜底来源（行为 = r30 及以前）。
+   * 2. `agent/assistant-stream`（模型吐字时的进程内帧，不落库）——只在本会话有进行中回合
+   *    （`this.streaming` 有记录）时消费：text-delta 按 attempt 累加成当前全文，再按节奏补发。
+   *
+   * 为什么分段必须走流帧而不是落库事件：落库的 `assistant/message` 只在一整个模型调用结束
+   * 时才追加一次，等它就没有「实时」可言了。
+   */
+  observeReplies() {
+    this.ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'assistant/message') return
+      const blocks = event.data?.message?.content
+      if (!Array.isArray(blocks)) return
+      const text = blocks
+        .filter(block => block?.type === 'text' && typeof block.text === 'string')
+        .map(block => block.text)
+        .join('\n')
+        .trim()
+      if (text.length > 0) this.latestReply.set(session.id, text)
+    })
+    this.ctx.on('agent/assistant-stream', (payload) => {
+      const sessionId = payload?.agent?.id
+      const frame = payload?.frame
+      if (typeof sessionId !== 'string' || frame?.type !== 'chunk') return
+      const state = this.streaming.get(sessionId)
+      if (state === undefined) return
+      const chunk = frame.chunk
+      if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || chunk.text.length === 0) return
+      const previous = typeof state.messages.get(frame.attemptId) === 'string' ? state.messages.get(frame.attemptId) : ''
+      state.messages.set(frame.attemptId, previous + chunk.text)
+      this.maybeDeliverStream(sessionId)
+    })
+  }
+
+  /**
+   * 回合进行中：把「到目前为止攒下的全文」超出已发长度的增量，补发成一条新 QQ 消息。
+   *
+   * 节奏由 `config.stream` 定：
+   * - 第一条只在回合跑满 `firstDelayMs` 后才发 —— 快回合永远走不到这里，行为与不分段一致；
+   * - 之后相邻两条间隔至少 `minIntervalMs`，模型连续吐字时不会把群里刷爆。
+   * 一次发送在途时新来的增量不排队、不另开一条：它留在 messages 里，随下一次判断补发。
+   * @param sessionId - 目标会话。
+   */
+  maybeDeliverStream(sessionId) {
+    const state = this.streaming.get(sessionId)
+    if (state === undefined || this.config.stream?.enabled !== true) return
+    const now = Date.now()
+    if (state.sending === true) return
+    if (!state.firstSent && now - state.turnStart < this.config.stream.firstDelayMs) return
+    const full = this.streamFullText(state)
+    const delta = full.slice(state.sentLen)
+    if (delta.trim().length < STREAM_MIN_CHARS) return
+    if (state.firstSent && now - (state.lastSentAt ?? 0) < this.config.stream.minIntervalMs) return
+    state.sending = true
+    // sentUpTo 取「发这一瞬间」的全文长度：在途期间新到的增量不算已发，留给下一段。
+    const sentUpTo = full.length
+    this.deliver(state.message, delta.trimEnd())
+      .then(() => {
+        state.sentLen = sentUpTo
+        state.firstSent = true
+        state.lastSentAt = Date.now()
+      })
+      .catch(error => this.report('发送分段回复到 QQ 失败', error))
+      .finally(() => { state.sending = false })
+  }
+
+  /**
+   * 回合结束：收尾分段状态。
+   *
+   * - 之前没发过分段（快回合 / 分段关闭）：`full` 就是这段回复的全文，交还正常投递路径；
+   * - 已发过分段：把还没补发的尾巴发掉，返回 `streamed: true`，runTurn 据此跳过整段投递
+   *   （否则同一段话发两遍）。
+   * @param sessionId - 目标会话。
+   * @returns `{ full, streamed }`；拿不到文本时 full 为 null。
+   */
+  flushStream(sessionId) {
+    const state = this.streaming.get(sessionId)
+    this.streaming.delete(sessionId)
+    if (state === undefined) return { full: null, streamed: false }
+    const full = this.streamFullText(state).trim()
+    if (state.firstSent === true) {
+      const remainder = full.slice(state.sentLen).trimEnd()
+      if (remainder.length > 0) {
+        void this.deliver(state.message, remainder)
+          .catch(error => this.report('发送分段收尾到 QQ 失败', error))
+      }
+      return { full: full.length > 0 ? full : null, streamed: true }
+    }
+    return { full: full.length > 0 ? full : null, streamed: false }
+  }
+
+  /** 把分段状态里所有 attempt 攒下的文本按到达顺序拼成当前全文。 */
+  streamFullText(state) {
+    let full = ''
+    for (const text of state.messages.values()) full += text
+    return full
+  }
+
+  /**
+   * 起客户端并连上 gateway。
+   * @returns 起停结果。
+   */
+  async connect() {
+    if (this.client !== null) return { ok: false, error: '已经在运行' }
+    const credentials = await this.resolveCredentials()
+    if (credentials.appId === undefined || credentials.clientSecret === undefined) {
+      return {
+        ok: false,
+        error: `缺少凭据：appId=${credentials.appId === undefined ? '未配置' : '已配置'}，clientSecret=${credentials.clientSecret === undefined ? '未配置' : '已配置'}（可写在 config，或存进凭据服务的 ${this.config.appIdRef} / ${this.config.clientSecretRef}——凭据名本身会叠加进程环境与 .env 文件）`,
+      }
+    }
+    this.client = new QqBotClient({
+      appId: credentials.appId,
+      clientSecret: credentials.clientSecret,
+      markdown: this.config.markdown,
+      log: message => this.report(message),
+      onEvent: (message) => {
+        this.handleInbound(message).catch(error => this.report('入站处理失败', error))
+      },
+      onStatus: (snapshot) => {
+        if (snapshot.lastError !== null) this.lastError = snapshot.lastError
+      },
+    })
+    await this.client.start()
+    return { ok: true }
+  }
+
+  /**
+   * 解析 appId / clientSecret：config 里写了就用，否则按引用名去凭据服务取。
+   *
+   * r19 的改动：删掉了旧代码里手写的 `process.env[envName]` 兜底。官方 `credentials` 契约里
+   * CredentialRef 本身就是「叠加在进程环境、provider 存储与 .env 文件之上」的名字，所以
+   * `resolve(ref)` 已经把环境变量那一层算进去了；再手写一层只会造成两条不一致的读取路径。
+   * @returns 解析结果。
+   */
+  async resolveCredentials() {
+    const pick = async (inline, ref) => {
+      if (inline !== undefined) return inline
+      const credentials = this.ctx.get('credentials')
+      if (credentials !== undefined) {
+        try {
+          const resolved = await credentials.resolve(ref)
+          // 契约：未配置时返回 undefined；配好了就是 ResolvedCredential，`value` 必有。
+          if (resolved !== undefined && typeof resolved.value === 'string' && resolved.value.length > 0) {
+            return resolved.value
+          }
+        } catch (error) {
+          this.report(`读取凭据 ${ref} 失败`, error)
+        }
+      }
+      return undefined
+    }
+    return {
+      appId: await pick(this.config.appId, this.config.appIdRef),
+      clientSecret: await pick(this.config.clientSecret, this.config.clientSecretRef),
+    }
+  }
+
+  /** 断开客户端。 */
+  disconnect() {
+    if (this.client === null) return { ok: false, error: '本来就没在运行' }
+    this.client.stop()
+    this.client = null
+    return { ok: true }
+  }
+
+  /**
+   * 刷新「凭据是否已配置」的信息。
+   *
+   * r19 的改动：改用官方的 `describe(ref)`——它的契约就是「给配置面看的、不回值」：
+   * `{ configured, source?, writable }`。旧实现用 `resolve(ref)` 来判断「是否已配置」，
+   * 等于为了一个布尔值把密钥读进内存，还把所有来源都谎报成 `source: 'credentials'`。
+   * 返回里仍然只保留状态字段，页面永远看不到已存的密钥。
+   */
+  async refreshCredentialsInfo() {
+    const credentials = this.ctx.get('credentials')
+    const look = async (ref) => {
+      if (credentials === undefined || typeof credentials.describe !== 'function') {
+        return { ref, configured: false, source: 'unavailable', writable: false }
+      }
+      try {
+        const info = await credentials.describe(ref)
+        return {
+          ref,
+          configured: info?.configured === true,
+          // 官方给的来源名（例如环境变量 / provider 存储）原样透出，不再一律写 'credentials'。
+          source: typeof info?.source === 'string' ? info.source : null,
+          writable: info?.writable === true,
+        }
+      } catch {
+        return { ref, configured: false, source: null, writable: false }
+      }
+    }
+    const [appId, clientSecret] = await Promise.all([
+      look(this.config.appIdRef),
+      look(this.config.clientSecretRef),
+    ])
+    this.credentialsInfo = {
+      appId: { ...appId, inline: this.config.appId !== undefined },
+      clientSecret: { ...clientSecret, inline: this.config.clientSecret !== undefined },
+    }
+  }
+
+  /**
+   * 把 appId / clientSecret 写进凭据服务。
+   *
+   * 设置页走这条路而不是让用户改 profile 的 YAML，免得密钥落到 patch 文件里。
+   * @param values - 待写入的值；省略或空串表示不改那一项。
+   * @returns 写入结果。
+   */
+  async setCredentials(values = {}) {
+    const credentials = this.ctx.get('credentials')
+    if (credentials === undefined || typeof credentials.set !== 'function') {
+      return { ok: false, error: '这个 profile 没有可用的凭据服务' }
+    }
+    const written = []
+    try {
+      if (typeof values.appId === 'string' && values.appId.trim().length > 0) {
+        await credentials.set(this.config.appIdRef, values.appId.trim())
+        written.push(this.config.appIdRef)
+      }
+      if (typeof values.clientSecret === 'string' && values.clientSecret.trim().length > 0) {
+        await credentials.set(this.config.clientSecretRef, values.clientSecret.trim())
+        written.push(this.config.clientSecretRef)
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    await this.refreshCredentialsInfo()
+    return { ok: true, written }
+  }
+
+  /**
+   * 开始扫码接入：创建一个 bind task 并把链接给用户。
+   *
+   * 这是 QQ 自己的「扫码即接入」流程，也是 Hermes 当初拿到凭据的方式：
+   * 手机 QQ 打开链接确认后，服务端返回 bot_appid 与用本地密钥加密的 secret。
+   * 本地密钥只留在这个进程的内存里，从不外发、不落盘、不进状态快照。
+   * @returns 给用户打开的链接。
+   */
+  async beginBind() {
+    try {
+      const task = await createBindTask()
+      this.bind = {
+        taskId: task.taskId,
+        key: task.key,
+        url: task.url,
+        startedAt: Date.now(),
+        status: 'pending',
+        appId: null,
+        openId: null,
+        error: null,
+        connected: false,
+        backoffMs: 0,
+        nextPollAt: 0,
+      }
+      return { ok: true, url: task.url, taskId: task.taskId }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.bind = { taskId: null, key: null, url: null, startedAt: Date.now(), status: 'error', appId: null, openId: null, error: message, connected: false }
+      return { ok: false, error: message }
+    }
+  }
+
+  /**
+   * 轮询一次扫码结果；完成时把凭据写进凭据服务并顺手连上 gateway。
+   * @returns 当前状态。
+   */
+  async pollBind() {
+    if (this.bind === null) return { ok: false, error: '还没有开始扫码接入' }
+    if (this.bind.status !== 'pending') {
+      return { ok: this.bind.status === 'completed', status: this.bind.status, appId: this.bind.appId, openId: this.bind.openId, error: this.bind.error, connected: this.bind.connected }
+    }
+    // QQ 对 poll_bind_result 有频率限制（实测直接返回「轮询频率过高，请稍后再试」），
+    // 所以由 Host 决定什么时候真的去问一次：页面尽管轮询，这里会自己节流。
+    if (Date.now() < (this.bind.nextPollAt ?? 0)) {
+      return { ok: true, status: 'pending', throttled: true }
+    }
+    try {
+      const result = await pollBindResult(this.bind.taskId)
+      // 问成功一次就把退避清零。
+      this.bind.backoffMs = 0
+      this.bind.nextPollAt = 0
+      this.bind.error = null
+      if (result.status === BindStatus.EXPIRED) {
+        this.bind.status = 'expired'
+        this.bind.key = null
+        return { ok: false, status: 'expired', error: '链接已过期，请重新开始扫码接入' }
+      }
+      if (result.status !== BindStatus.COMPLETED) return { ok: true, status: 'pending' }
+      const clientSecret = decryptSecret(result.encryptedSecret, this.bind.key)
+      // 密钥用完即弃：它只在这一次解密里有意义。
+      this.bind.key = null
+      const saved = await this.setCredentials({ appId: result.appId, clientSecret })
+      if (saved.ok !== true) {
+        this.bind.status = 'error'
+        this.bind.error = saved.error
+        return { ok: false, status: 'error', error: saved.error }
+      }
+      this.bind.status = 'completed'
+      this.bind.appId = result.appId
+      this.bind.openId = result.openId
+      // 用户扫完码的意图就是"接上"，所以顺手连一次；连不上也不影响凭据已保存。
+      const connected = await this.connect()
+      this.bind.connected = connected.ok === true
+      if (connected.ok !== true) this.bind.error = connected.error
+      return { ok: true, status: 'completed', appId: result.appId, openId: result.openId, connected: this.bind.connected, error: this.bind.error }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // 瞬时失败不是终态：最常见的就是 QQ 的频率限制。保持 pending、指数退避后自动重试，
+      // 这样页面可以一直轮询而不会把一次限流变成"接入失败"。
+      const backoff = (this.bind.backoffMs ?? 0) === 0
+        ? 5000
+        : Math.min(this.bind.backoffMs * 2, 30_000)
+      this.bind.backoffMs = backoff
+      this.bind.nextPollAt = Date.now() + backoff
+      this.bind.error = `${message}（${Math.round(backoff / 1000)} 秒后自动重试）`
+      return { ok: true, status: 'pending', throttled: true, error: this.bind.error }
+    }
+  }
+
+  /**
+   * 设置页/命令用的状态快照。
+   * @returns 可序列化状态。
+   */
+  snapshot() {
+    this.prunePending()
+    return {
+      enabled: this.config.enabled,
+      running: this.client !== null,
+      client: this.client === null ? null : this.client.snapshot(),
+      lastError: this.lastError,
+      lastTurn: this.lastTurn,
+      workspacePath: this.config.workspacePath,
+      perChatWorkspace: this.config.perChatWorkspace,
+      workspaceRoot: this.config.workspaceRoot,
+      permissions: {
+        defaultTier: this.config.permissions.defaultTier,
+        users: this.config.permissions.users,
+        tiers: Object.fromEntries(Object.entries(this.config.permissions.tiers).map(([tierName, tier]) => [tierName, {
+          paths: tier.paths,
+          allow: tier.allow,
+          deny: tier.deny,
+          // 这一档的会话挂哪个 preset（null = 用插件的全局 agentPreset）。
+          preset: tier.preset ?? null,
+          summary: describeTier(tier),
+        }])),
+      },
+      route: this.resolveAgentOptions() ?? null,
+      credentials: this.credentialsInfo ?? null,
+      // 只暴露扫码流程的进度，绝不暴露本地密钥。
+      bind: this.bind === null ? null : {
+        status: this.bind.status,
+        url: this.bind.url,
+        taskId: this.bind.taskId,
+        appId: this.bind.appId,
+        openId: this.bind.openId,
+        startedAt: this.bind.startedAt,
+        error: this.bind.error,
+        connected: this.bind.connected,
+      },
+      allowFrom: this.config.allowFrom,
+      allow: [...this.state.allow],
+      pending: Object.entries(this.state.pending).map(([code, entry]) => ({
+        code,
+        userId: entry?.userId ?? '',
+        kind: entry?.kind ?? '',
+        at: Number(entry?.at ?? 0),
+      })),
+      chats: Object.entries(this.state.chats).map(([key, entry]) => ({
+        key,
+        sessionId: entry?.sessionId ?? '',
+        createdAt: entry?.createdAt ?? '',
+        // 会话真正落地的工作目录，以及这个聊天当前的档——设置页要能一眼看出谁在哪儿、能做什么。
+        workspace: typeof entry?.workspace === 'string' ? entry.workspace : null,
+        expectedWorkspace: this.chatWorkspaceDir(key),
+        tier: tierForChat(this.config.permissions, key, key.split(':')[1]).tierName,
+      })),
+      queueDepth: [...this.queues.values()].reduce((total, queue) => total + queue.items.length, 0),
+      workspace: {
+        path: this.config.workspacePath,
+        perChat: this.config.perChatWorkspace,
+        root: this.config.workspaceRoot,
+        attach: this.config.attachToWorkspace,
+        name: this.workspaceName,
+        attached: this.attached.size,
+        skipped: this.attachFailed.size,
+      },
+      attachments: { enabled: this.config.attachments, maxImageBytes: this.config.maxImageBytes },
+      // markdown 的两个事实分开报：配置里开没开、以及是否已经被平台拒过而降级成纯文本。
+      markdown: {
+        configured: this.config.markdown === true,
+        broken: this.client?.markdownBroken === true,
+      },
+      agentPreset: this.config.agentPreset ?? this.presetResolved ?? null,
+      presetError: this.presetError ?? null,
+      // QQ 侧命令：配置面 + 最近一次执行（设置页据此判断命令有没有被识别）。
+      commands: {
+        enabled: this.config.commands?.enabled === true,
+        unknown: this.config.commands?.unknown ?? 'hint',
+        guest: this.config.commands?.guest === true,
+        count: this.commandCount,
+        last: this.lastCommand,
+      },
+    }
+  }
+
+  /**
+   * 把一个聊天键手工加进白名单（设置页用）。
+   * @param userId - QQ openid。
+   * @returns 是否新增。
+   */
+  async allow(userId) {
+    const value = String(userId ?? '').trim()
+    if (value.length === 0) return false
+    if (this.state.allow.includes(value)) return false
+    this.state.allow.push(value)
+    for (const [code, entry] of Object.entries(this.state.pending)) {
+      if (entry?.userId === value) delete this.state.pending[code]
+    }
+    await this.save()
+    return true
+  }
+
+  /**
+   * 从白名单移除。
+   * @param userId - QQ openid。
+   * @returns 是否移除。
+   */
+  async revoke(userId) {
+    const value = String(userId ?? '').trim()
+    const before = this.state.allow.length
+    this.state.allow = this.state.allow.filter(entry => entry !== value)
+    if (this.state.allow.length === before) return false
+    await this.save()
+    return true
+  }
+
+  /**
+   * 用配对码授权一个用户。
+   * @param code - 配对码。
+   * @returns 授权到的 openid，或失败原因。
+   */
+  async approve(code) {
+    this.prunePending()
+    const key = String(code ?? '').trim().toUpperCase()
+    const entry = this.state.pending[key]
+    if (entry === undefined) return { ok: false, error: '配对码不存在或已过期' }
+    delete this.state.pending[key]
+    if (!this.state.allow.includes(entry.userId)) this.state.allow.push(entry.userId)
+    await this.save()
+    return { ok: true, userId: entry.userId, kind: entry.kind, chatId: entry.chatId }
+  }
+
+  /**
+   * 拒绝一个配对码。
+   * @param code - 配对码。
+   * @returns 是否删除。
+   */
+  async deny(code) {
+    this.prunePending()
+    const key = String(code ?? '').trim().toUpperCase()
+    if (this.state.pending[key] === undefined) return false
+    delete this.state.pending[key]
+    await this.save()
+    return true
+  }
+
+  /**
+   * 忘掉一个聊天：删掉 聊天→会话 映射，并把它从 workspace 里摘掉。
+   *
+   * 非破坏性：会话日志留在磁盘上，只是不再从这个聊天进入、也不再出现在侧边栏
+   * 的项目分组里。下次这个聊天再发消息会按新会话重新开始。
+   * @param key - 聊天键，形如 `c2c:<openid>` / `group:<group_openid>`。
+   * @param options - `detach: false` 表示只换代、不把这个会话从 workspace 里摘掉。
+   *   归档自动换代走的正是这条路：被归档的会话要留在它原来的项目分组里，将来取消归档
+   *   才回得到原位；把它摘掉等于顺手破坏了用户的归档语义。
+   * @returns 处理结果。
+   */
+  async forgetChat(key, options = {}) {
+    const detach = options?.detach !== false
+    const chatKey = String(key ?? '').trim()
+    const entry = this.state.chats[chatKey]
+    if (entry === undefined || typeof entry.sessionId !== 'string') {
+      // 映射已经不存在（比如被清理过）也允许"换代"：这样还能靠它把某个聊天
+      // 从"没有工具的老会话"切到一个带工具的干净会话。
+      this.state.generations = { ...(this.state.generations ?? {}), [chatKey]: Number(this.state.generations?.[chatKey] ?? 0) + 1 }
+      await this.save()
+      return { ok: true, sessionId: null, detached: false, generation: this.state.generations[chatKey], note: '原本就没有映射，已直接换代' }
+    }
+    delete this.state.chats[chatKey]
+    this.state.generations = { ...(this.state.generations ?? {}), [chatKey]: Number(this.state.generations?.[chatKey] ?? 0) + 1 }
+    await this.save()
+    let detached = false
+    const registry = detach ? this.ctx.get('workspaceRegistry') : undefined
+    if (registry !== undefined && typeof registry.resolveByPath === 'function') {
+      try {
+        // 摘的是这个会话**真正挂上去的那个**工作区：映射里记着它就优先用它。
+        // 少了这一步，工作区迁移时会去新目录里找老会话（找不到），老会话就永远赖在
+        // 老项目分组里——因为 config 派生出来的目录在迁移那一刻已经是新的了。
+        const target = typeof entry.workspace === 'string' ? entry.workspace : this.chatWorkspaceDir(chatKey)
+        const workspace = await registry.resolveByPath(target)
+        if (workspace !== undefined && typeof workspace.detachSession === 'function') {
+          await workspace.detachSession(entry.sessionId)
+          detached = true
+        }
+      } catch {
+        // 这个会话可能从来没挂上过（cwd 不匹配），那不是错误。
+        detached = false
+      }
+    }
+    this.attached.delete(entry.sessionId)
+    this.attachFailed.delete(entry.sessionId)
+    return { ok: true, sessionId: entry.sessionId, detached, generation: this.state.generations[chatKey] }
+  }
+
+  /**
+   * 脱机把一条消息喂进同一条管线，用来在没有真实 QQ 连接时验证链路。
+   *
+   * `dryRun` 时把要发出去的文本记在内存里而不真的调用 QQ API。
+   * @param input - 归一化形状的入站消息。
+   * @returns 处理结果。
+   */
+  async simulate(input) {
+    const message = {
+      kind: input.kind === 'group' ? 'group' : 'c2c',
+      messageId: String(input.messageId ?? `sim-${randomUUID()}`),
+      text: String(input.text ?? ''),
+      userId: String(input.userId ?? 'SIM-USER'),
+      chatId: String(input.chatId ?? input.userId ?? 'SIM-USER'),
+      timestamp: Date.now(),
+      // 附件按平台形状透传，好让附件链路也能脱机验证。
+      attachments: Array.isArray(input.attachments) ? input.attachments : [],
+    }
+    const captured = []
+    const realClient = this.client
+    if (input.dryRun === true) {
+      this.client = {
+        send: async (options) => {
+          captured.push({ kind: options.kind, chatId: options.chatId, text: options.text })
+          return { ok: true, sent: 1 }
+        },
+        // 干跑模式把网络 I/O 换成固定夹具：一个合法的 1×1 PNG，好让附件链路
+        // （下载 → 存成持久图片 → 进用户消息）在脱机状态下也能被验证。
+        download: async () => ({ bytes: SIMULATED_PNG, contentType: 'image/png' }),
+        snapshot: () => ({ state: 'simulated' }),
+      }
+    }
+    try {
+      const outcome = await this.handleInbound(message)
+      const record = { at: Date.now(), input: message, outcome: outcome?.outcome ?? 'unknown', detail: outcome, captured }
+      this.simulated.unshift(record)
+      this.simulated = this.simulated.slice(0, 20)
+      return record
+    } finally {
+      if (input.dryRun === true) this.client = realClient
+    }
+  }
+}

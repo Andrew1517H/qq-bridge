@@ -1,0 +1,26 @@
+# qq-bridge agent guide
+
+TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) plugin. Core is in `src/core`, adapters in `src/adapters`, the DSH plugin in `src/plugin`; `tsc` emits `dist/`. MIT licensed.
+
+## Commands
+- `npm ci && npm test` — build + 15 `node:test` cases (Node >= 24 required for `node:sqlite`).
+- `npm run update-check [-- --json]` — compare local package version/git commit with GitHub.
+- `bash scripts/deploy-plugin.sh` — test, stage, back up, swap the deployed plugin directory, restart the DSH service.
+- `atlas state / tree / check` — optional repository inspection; the atlas MCP tools are available in the DSH session when the atlas plugin is installed.
+
+## Development workflow
+- Do feature work on a branch (`feat/...`, `fix/...`), open a PR, and let CI pass before merging to `main`.
+- CI (`.github/workflows/ci.yml`) runs `npm ci && npm test` plus a secret-pattern scan on push/PR to `main` and on manual dispatch.
+- There is no npm publish: `private: true` is intentional, the GitHub repository is public. License is MIT.
+
+## CD (explicit, pull-based)
+- Nothing auto-deploys from CI. On the deployment host, from the checkout: `git switch main && git pull --ff-only`, then `bash scripts/deploy-plugin.sh` (or `PULL=1 bash scripts/deploy-plugin.sh`).
+- The deploy script keeps the DSH profile identity by renaming the deployed copy to `@local/dsh-qq-bridge-r30` (package.json, `cordis.patch.yml`, and the client id in `dist/plugin/client.js`). The repository itself stays `qq-bridge`. Do not change the profile link/package name.
+- Override defaults with env vars: `PLUGIN_DIR` (default `/opt/dsh/plugins/dsh-qq-bridge-r30`), `PACKAGE_NAME`, `DSH_SERVICE` (default `dsh-qq`), `BACKUP_DIR` (default `$HOME/dsh-backups`). Previous plugin directories are kept as `<PLUGIN_DIR>.pre-<timestamp>`.
+- Deploying restarts the DSH service and rotates its web login token. If you are working inside that same DSH web session, the restart ends your session; reopen with a fresh login URL afterwards.
+- On a failure the script restores the previous plugin directory and restarts the service.
+
+## Rules
+- Never commit credentials, tokens, QQ account identifiers or server secrets. Keep deployment config with secrets outside the repository.
+- Keep the LLBot adapter independent of the DSH plugin; the plugin still uses the QQ Official Bot API until LLBot login is wired in.
+- Keep personal paths, IPs and identifiers out of source, docs, tests and fixtures. Use documentation addresses such as `127.0.0.1` or `example.test`.
