@@ -19,7 +19,7 @@
  *   而这条路径只需要回复文本，标记不引入任何新的挂载点，也不受「老会话补不上新工具」影响。
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { IMAGE_SOFT_LIMIT, QqBotClient, mediaTypeFor } from './qq-protocol.js'
 import { createBindTask, pollBindResult, decryptSecret, BindStatus } from './qq-onboard.js'
@@ -37,8 +37,12 @@ import {
   tierForChat,
   workspaceDirFor as deriveWorkspaceDir,
   workspaceReadme,
+  workspaceAgentsNote,
+  chatHistoryReadme,
+  peopleStub,
+  recordsStub,
 } from './tenancy.js'
-import { LlbotService, normalizeLlbotSettings, publicLlbotSettings, composeOfficialGroupPrompt } from './llbot-service.js'
+import { LlbotService, normalizeLlbotSettings, publicLlbotSettings, composeOfficialPrompt } from './llbot-service.js'
 
 /** 配对码字母表（去掉了 0/O/1/I）。 */
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -186,6 +190,7 @@ export class QqBridge {
     this.llbotSettings = normalizeLlbotSettings(config.llbot, config.llbot)
     this.llbotSettingsPath = join(config.dshHome, 'qq-bridge', 'llbot-settings.json')
     this.lastLlbotContext = null
+    this.lastWorkspaceHistory = null
     this.queues = new Map()
     this.latestReply = new Map()
     /**
@@ -194,7 +199,7 @@ export class QqBridge {
      * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
      */
     this.streaming = new Map()
-    this.state = { allow: [], pending: {}, chats: {}, generations: {} }
+    this.state = { allow: [], pending: {}, chats: {}, generations: {}, turnCounts: {} }
     this.statePath = join(config.dshHome, 'qq-bridge', 'state.json')
     this.lastError = null
     this.lastTurn = null
@@ -227,6 +232,7 @@ export class QqBridge {
         pending: parsed?.pending !== null && typeof parsed?.pending === 'object' ? parsed.pending : {},
         chats: parsed?.chats !== null && typeof parsed?.chats === 'object' ? parsed.chats : {},
         generations: parsed?.generations !== null && typeof parsed?.generations === 'object' ? parsed.generations : {},
+        turnCounts: parsed?.turnCounts !== null && typeof parsed?.turnCounts === 'object' ? parsed.turnCounts : {},
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
@@ -554,18 +560,15 @@ export class QqBridge {
   chatContext(message) {
     const key = `${message.kind}:${message.chatId}`
     const { tierName, tier, matchedBy } = tierForChat(this.config.permissions, key, message.userId)
-    // 这一档的会话该挂哪个 preset：档位自己指定优先，否则用插件的全局 `agentPreset`
-    // （为 undefined 时表示"注册表的默认预设"——那种情况没法比较，归一成 null）。
-    const preset = typeof tier.preset === 'string' && tier.preset.length > 0 ? tier.preset : this.config.agentPreset
-    return { key, dir: this.chatWorkspaceDir(key), tierName, tier, matchedBy, preset: preset ?? null }
+    // 会话统一使用插件配置的 agentPreset（不再有访客专用预设）。
+    return { key, dir: this.chatWorkspaceDir(key), tierName, tier, matchedBy, preset: this.config.agentPreset ?? null }
   }
 
   /**
-   * 确保这个聊天的工作区目录存在，并放一份人读的归属说明。
-   *
-   * 说明文件刻意是 `README.md` 而不是 `AGENTS.md`：后者会被官方 agent-instructions 注入
-   * 该目录里的每一次请求，而这份内容只对人有用，进上下文是白耗 token。
-   * 失败不阻止这一轮——目录真建不出来时，会在建会话那一步以更清楚的方式失败。
+   * 确保这个聊天的工作区目录存在，并完成新工作区初始化：
+   * 从模板复制人格/知识库、生成本聊天专属的 people.md 与 records/、
+   * 在 AGENTS.md 末尾追加只读聊天记录与可操作目录边界提示、创建 chat-history/。
+   * 只在 perChatWorkspace 开启时生效；每个聊天独立，旧会话与历史不删除。
    * @param dir - 目标目录。
    * @param key - 聊天键。
    */
@@ -577,20 +580,60 @@ export class QqBridge {
       this.report(`创建 ${key} 的工作区目录 ${dir} 失败`, error)
       return
     }
-    const readme = join(dir, 'README.md')
-    try {
-      await readFile(readme, 'utf8')
-      return
-    } catch (error) {
-      if (error?.code !== 'ENOENT') {
-        this.report(`读取 ${dir} 的说明文件失败`, error)
-        return
+    const exists = async (p) => {
+      try { await stat(p); return true } catch (error) {
+        if (error?.code === 'ENOENT') return false
+        throw error
       }
     }
+    const writeIfAbsent = async (p, content) => {
+      if (await exists(p)) return
+      await writeFile(p, content, 'utf8')
+    }
+    const markerPath = join(dir, '.qq-bridge', 'workspace.json')
     try {
-      await writeFile(readme, workspaceReadme(key, dir, new Date().toISOString()), 'utf8')
+      if (!(await exists(markerPath))) {
+        const templateDir = typeof this.config.workspaceTemplateDir === 'string' ? this.config.workspaceTemplateDir.trim() : ''
+        if (templateDir.length > 0) {
+          try {
+            const info = await stat(templateDir)
+            if (info.isDirectory()) await cp(templateDir, dir, { recursive: true, force: false, errorOnExist: false })
+            else this.report(`工作区模板不是目录：${templateDir}`)
+          } catch (error) {
+            if (error?.code !== 'ENOENT') this.report(`从模板 ${templateDir} 初始化 ${key} 的工作区失败`, error)
+          }
+        }
+        await mkdir(join(dir, 'records'), { recursive: true })
+        await writeIfAbsent(join(dir, 'records', 'README.md'), recordsStub())
+        await writeIfAbsent(join(dir, 'people.md'), peopleStub())
+        const agentsPath = join(dir, 'AGENTS.md')
+        let existingAgents = ''
+        if (await exists(agentsPath)) existingAgents = await readFile(agentsPath, 'utf8')
+        if (!existingAgents.includes('会话、聊天记录与工作区（qq-bridge 自动生成）')) {
+          const llbotGroupId = this.llbot?.groupForOfficialChat?.(key) ?? null
+          const note = workspaceAgentsNote(key, dir, llbotGroupId)
+          await writeFile(agentsPath, existingAgents.trim().length > 0 ? `${existingAgents.trimEnd()}\n${note}` : `# AGENTS\n${note}`, 'utf8')
+        }
+        await mkdir(join(dir, '.qq-bridge'), { recursive: true })
+        await writeFile(markerPath, JSON.stringify({ chatKey: key, workspace: dir, templateDir: templateDir || null, createdAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
+      }
+      await writeIfAbsent(join(dir, 'README.md'), workspaceReadme(key, dir, new Date().toISOString()))
+      const llbotGroupId = this.llbot?.groupForOfficialChat?.(key) ?? null
+      await mkdir(join(dir, 'chat-history', 'llbot'), { recursive: true })
+      await writeIfAbsent(join(dir, 'chat-history', 'README.md'), chatHistoryReadme(key, llbotGroupId))
     } catch (error) {
-      this.report(`写 ${dir} 的说明文件失败`, error)
+      this.report(`初始化 ${key} 的工作区 ${dir} 失败`, error)
+    }
+  }
+
+  /** Refresh the mapped LLBot group history snapshot inside this chat's workspace. */
+  async syncChatHistory(chat) {
+    if (this.config.perChatWorkspace !== true || this.llbot === null) return
+    try {
+      const exported = this.llbot.exportHistoryForOfficialChat(chat.key, chat.dir)
+      if (exported !== null) this.lastWorkspaceHistory = { at: Date.now(), ...exported }
+    } catch (error) {
+      this.report(`同步 ${chat.key} 的聊天记录到工作区失败`, error)
     }
   }
 
@@ -1009,6 +1052,24 @@ export class QqBridge {
   }
 
   /**
+   * 一轮正常完成后计数；达到 sessionTurnLimit 时自动换代（旧会话保留在工作区里）。
+   * blocked / 抛错的轮次在别处处理，不计入。
+   */
+  async recordCompletedTurn(chatKey) {
+    const limit = Number(this.config.sessionTurnLimit ?? 50)
+    const count = Number(this.state.turnCounts?.[chatKey] ?? 0) + 1
+    if (limit > 0 && count >= limit) {
+      const previous = this.state.chats[chatKey]?.sessionId ?? null
+      await this.forgetChat(chatKey, { detach: false })
+      this.report(`QQ 聊天 ${chatKey} 已完成 ${limit} 轮，自动换代（旧会话 ${previous ?? '未知'} 保留）`)
+      return { rotated: true, count, limit, previous }
+    }
+    this.state.turnCounts = { ...(this.state.turnCounts ?? {}), [chatKey]: count }
+    await this.save()
+    return { rotated: false, count, limit }
+  }
+
+  /**
    * 跑一轮：投递用户消息、等回合静止、把最后一段文本发回 QQ。
    *
    * **换代判据（r19 的改动）**：`turn/end` 的 `reason.kind === 'blocked'`。
@@ -1030,14 +1091,17 @@ export class QqBridge {
   async runTurn(message) {
     const chatKey = `${message.kind}:${message.chatId}`
     const chat = this.chatContext(message)
+    // 新聊天工作区初始化（模板/人格/只读聊天记录）并同步 LLBot 群归档快照。
+    await this.ensureWorkspaceDir(chat.dir, chat.key)
+    await this.syncChatHistory(chat)
     const started = Date.now()
     // 换代说明里说的是用户真正看到的那一段（第一代），不是中途路过的那些。
     let refreshedFrom = null
     // 租户迁移：这个聊天的工作区换过（刚开启 perChatWorkspace，或 workspaceRoot 改了），
     // 而老会话的 cwd 写死在记录里，只能换代搬过去。
     let workspaceMoved = null
-    // preset 变了也要换代：预设只能在会话第一轮之前选定，所以一个用 `standard` 出生的访客会话
-    // 即使档位后来指向 `qq-guest`，它仍然带着全局 AGENTS.md（含记忆条目）。
+    // preset 变了也要换代：预设只能在会话第一轮之前选定，所以出生的老会话
+    // 即使后来配置了新的 agentPreset，它仍然按出生时的预设运行。
     let presetMoved = null
     for (let attempt = 0; attempt < MAX_GENERATION_REFRESH; attempt += 1) {
       const mapped = this.state.chats[chatKey]
@@ -1060,8 +1124,10 @@ export class QqBridge {
       // 处理阶段抛错的路径已在 runTurnOnce 里报告过；这里不静默失败，也不再重试。
       if (turn === null) return
       if (refreshedFrom === null && turn.endReason === 'blocked') refreshedFrom = sessionId
+      const rotation = await this.recordCompletedTurn(chatKey)
       // 说明直接附在回复最前面：不额外发一条消息，少一次 API 调用、也少一个限流点。
       const notices = []
+      if (rotation.rotated) notices.push(`（本聊天已完成 ${rotation.limit} 轮，已自动开启新会话；旧会话保留，可用 session_search 搜索）`)
       if (workspaceMoved !== null) {
         notices.push(`（已为这个聊天启用独立工作区 ${workspaceMoved.to}，这段对话从这里重新开始）`)
       }
@@ -1093,6 +1159,8 @@ export class QqBridge {
         workspaceMoved,
         // 非 null = 这一轮因为「档位的 preset 变了」而换到了新会话（设置页能看到）。
         presetMoved,
+        // 这一轮是否触发了满 50 轮自动换代。
+        autoRotated: rotation.rotated,
         // 这一轮用的权限档与工作区，出问题时一眼看得出是哪个租户。
         tier: chat.tierName,
         workspace: chat.dir,
@@ -1177,9 +1245,8 @@ export class QqBridge {
           this.lastLlbotContext = { at: Date.now(), groupId: found.groupId, messages: found.messages, chars: found.text.length, truncated: found.truncated === true }
         }
       }
-      const text = message.kind === 'group'
-        ? composeOfficialGroupPrompt(llbotContext, message)
-        : message.text
+      const tenant = chat ?? this.chatContext(message)
+      const text = composeOfficialPrompt(llbotContext, message, tenant?.dir ?? '')
       const { blocks: content, stats } = await this.buildContent(message, text)
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
@@ -1723,8 +1790,7 @@ export class QqBridge {
           allow: tier.allow,
           deny: tier.deny,
           // 这一档的会话挂哪个 preset（null = 用插件的全局 agentPreset）。
-          preset: tier.preset ?? null,
-          summary: describeTier(tier),
+              summary: describeTier(tier),
         }])),
       },
       route: this.resolveAgentOptions() ?? null,
@@ -1866,11 +1932,15 @@ export class QqBridge {
       // 映射已经不存在（比如被清理过）也允许"换代"：这样还能靠它把某个聊天
       // 从"没有工具的老会话"切到一个带工具的干净会话。
       this.state.generations = { ...(this.state.generations ?? {}), [chatKey]: Number(this.state.generations?.[chatKey] ?? 0) + 1 }
+      this.state.turnCounts = { ...(this.state.turnCounts ?? {}) }
+      delete this.state.turnCounts[chatKey]
       await this.save()
       return { ok: true, sessionId: null, detached: false, generation: this.state.generations[chatKey], note: '原本就没有映射，已直接换代' }
     }
     delete this.state.chats[chatKey]
     this.state.generations = { ...(this.state.generations ?? {}), [chatKey]: Number(this.state.generations?.[chatKey] ?? 0) + 1 }
+    this.state.turnCounts = { ...(this.state.turnCounts ?? {}) }
+    delete this.state.turnCounts[chatKey]
     await this.save()
     let detached = false
     const registry = detach ? this.ctx.get('workspaceRegistry') : undefined

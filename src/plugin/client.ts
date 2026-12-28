@@ -137,6 +137,7 @@ const STRINGS = {
         llbotGroupMapPlaceholder: '官方群 openid=LLBot 数字群号（每行一条）',
         llbotContextLimit: '上下文条数上限',
         llbotContextChars: '上下文字符上限',
+        llbotHistoryLimit: '导出到工作区 chat-history 的最近条数（0=不导出）',
         llbotSave: '保存 LLBot 设置',
         llbotStatusTitle: 'LLBot 状态（只收不发）',
         llbotRunning: '运行中',
@@ -257,6 +258,7 @@ const STRINGS = {
         llbotGroupMapPlaceholder: 'official group openid=LLBot numeric group id (one per line)',
         llbotContextLimit: 'Context message limit',
         llbotContextChars: 'Context character limit',
+        llbotHistoryLimit: 'Recent messages exported to workspace chat-history (0 = off)',
         llbotSave: 'Save LLBot settings',
         llbotStatusTitle: 'LLBot status (receive-only)',
         llbotRunning: 'running',
@@ -558,6 +560,7 @@ const STRINGS = {
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroupMap')), lbTextarea(lbText.groupMap, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groupMap: v })), t('llbotGroupMapPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextLimit')), lbInput(lb.context?.limit, (v) => setLbContext({ limit: Number(v) || 30 }), '30', 'number')),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextChars')), lbInput(lb.context?.maxChars, (v) => setLbContext({ maxChars: Number(v) || 12000 }), '12000', 'number')),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotHistoryLimit')), lbInput(lb.historyLimit, (v) => setLb({ historyLimit: Number(v) || 0 }), '500', 'number')),
             h('div', { className: 'dshqq-actions' },
               button(t('llbotSave'), async () => {
                 if (lb === null) return

@@ -3,7 +3,7 @@
 TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) plugin. Core is in `src/core`, adapters in `src/adapters`, the DSH plugin in `src/plugin`; `tsc` emits `dist/`. MIT licensed.
 
 ## Commands
-- `npm ci && npm test` — build + 22 `node:test` cases (Node >= 24 required for `node:sqlite`).
+- `npm ci && npm test` — build + 23 `node:test` cases (Node >= 24 required for `node:sqlite`).
 - `npm run update-check [-- --json]` — compare local package version/git commit with GitHub.
 - `bash scripts/deploy-plugin.sh` — test, stage, back up, swap the deployed plugin directory, restart the DSH service.
 - `atlas state / tree / check` — run `atlas check .` before opening a PR and keep it PASS (secret scan, README length, temp files, local links).
@@ -23,5 +23,6 @@ TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) 
 
 ## Rules
 - Never commit credentials, tokens, QQ account identifiers or server secrets. Keep deployment config with secrets outside the repository.
-- LLBot is receive-only: the adapter, OneBot client and DSH plugin must never send messages through LLBot. Official QQ bot turns resolve `llbot.groupMap` (official group openid -> LLBot numeric group id) and prefix archived LLBot context; the reply still goes through the QQ Official Bot API.
+- LLBot is receive-only: the adapter, OneBot client and DSH plugin must never send messages through LLBot. Official QQ bot turns resolve `llbot.groupMap` (official group openid -> LLBot numeric group id), prefix archived LLBot context clearly marked read-only, and reply through the QQ Official Bot API. Mapped group history is exported to `<workspace>/chat-history/llbot/`.
+- Each QQ chat gets its own workspace/session/history (`perChatWorkspace`). New workspaces are seeded from `workspaceTemplateDir`; keep persona/knowledge templates there and never share per-chat `people.md`, `records/` or `chat-history/`. `/new` and `sessionTurnLimit` (default 50 completed turns) rotate sessions without deleting old logs; old sessions stay searchable via `session_search` scoped by workspace.
 - Keep personal paths, IPs and identifiers out of source, docs, tests and fixtures. Use documentation addresses such as `127.0.0.1` or `example.test`.

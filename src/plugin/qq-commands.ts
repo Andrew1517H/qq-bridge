@@ -250,13 +250,12 @@ async function runNew({ bridge, message, chat }) {
     return '这一轮还在跑，先等它结束（或 /stop）再换代——换代会把老会话换成新的，正在跑的那一轮结束时会把它记回来。'
   }
   const previous = bridge.sessionIdFor(message)
-  const result = await bridge.forgetChat(chat.key, { detach: true })
+  const result = await bridge.forgetChat(chat.key, { detach: false })
   if (result?.ok !== true) return `换代失败：${result?.error ?? '未知原因'}`
   const next = bridge.sessionIdFor(message)
   return [
-    `已换代：老会话 ${previous} 的日志留在磁盘上${result.detached === true ? '，已从侧边栏项目里摘掉' : ''}。`,
-    `下一条消息会落到新会话 **${next}**（上下文从零）。`,
-    '工作区目录与你在库里记的东西（笔记、索引、档案）都不受影响。',
+    `已换代：老会话 ${previous} 的日志留在磁盘和当前聊天工作区历史里，可用 session_search 搜索。`,
+    `下一条消息会落到新会话 **${next}**（上下文从零；当前工作区文件、聊天记录与人格不变）。`,
   ].join('\n')
 }
 
