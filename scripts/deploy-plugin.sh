@@ -6,8 +6,8 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLUGIN_DIR="${PLUGIN_DIR:-/opt/dsh/plugins/dsh-qq-bridge-r30}"
-PACKAGE_NAME="${PACKAGE_NAME:-@local/dsh-qq-bridge-r30}"
+PLUGIN_DIR="${PLUGIN_DIR:-/opt/dsh/plugins/dsh-qq-bridge}"
+PACKAGE_NAME="${PACKAGE_NAME:-@local/dsh-qq-bridge}"
 DSH_SERVICE="${DSH_SERVICE:-dsh-qq}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/dsh-backups}"
 RUN_TESTS="${RUN_TESTS:-1}"

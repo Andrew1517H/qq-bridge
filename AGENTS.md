@@ -16,8 +16,8 @@ TypeScript toolkit for QQ group archiving/context plus a DeepSeek Harness (DSH) 
 
 ## CD (explicit, pull-based)
 - Nothing auto-deploys from CI. On the deployment host, from the checkout: `git switch main && git pull --ff-only`, then `bash scripts/deploy-plugin.sh` (or `PULL=1 bash scripts/deploy-plugin.sh`).
-- The deploy script keeps the DSH profile identity by renaming the deployed copy to `@local/dsh-qq-bridge-r30` (package.json, `cordis.patch.yml`, and the client id in `dist/plugin/client.js`). The repository itself stays `qq-bridge`. Do not change the profile link/package name.
-- Override defaults with env vars: `PLUGIN_DIR` (default `/opt/dsh/plugins/dsh-qq-bridge-r30`), `PACKAGE_NAME`, `DSH_SERVICE` (default `dsh-qq`), `BACKUP_DIR` (default `$HOME/dsh-backups`). Previous plugin directories are kept as `<PLUGIN_DIR>.pre-<timestamp>`.
+- The deploy script keeps the DSH profile identity by renaming the deployed copy to `@local/dsh-qq-bridge` (package.json, `cordis.patch.yml`, and the client id in `dist/plugin/client.js`). The repository itself stays `qq-bridge`. Keep the profile link/package name in sync with this identity.
+- Override defaults with env vars: `PLUGIN_DIR` (default `/opt/dsh/plugins/dsh-qq-bridge`), `PACKAGE_NAME`, `DSH_SERVICE` (default `dsh-qq`), `BACKUP_DIR` (default `$HOME/dsh-backups`). Previous plugin directories are kept as `<PLUGIN_DIR>.pre-<timestamp>`.
 - Deploying restarts the DSH service and rotates its web login token. If you are working inside that same DSH web session, the restart ends your session; reopen with a fresh login URL afterwards.
 - On a failure the script restores the previous plugin directory and restarts the service.
 
