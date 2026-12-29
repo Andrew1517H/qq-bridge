@@ -13,7 +13,7 @@
 - 长回复按段落/换行分片；markdown 自动降级纯文本；长回合支持安全分段与收到新消息时打断。
 - 官方机器人入站图片与文件都下载到当前聊天私有工作区（`attachments/incoming/`，manifest 记录来源 ID/文件名/MIME/大小/SHA-256/状态与 origin）；图片同时转成 DSH 图片附件，文件可按路径读取。出站 `[[img: 相对路径]]` / `[[file: 相对路径]]` 媒体发送，带路径/大小安全校验：图片与普通文件（文件卡片）、MP4 视频（file_type 2）、SILK 语音（file_type 3），每轮最多 5 个；Markdown 发送失败自动降级纯文本。
 - **OneBot 群归档（只收不发）**：按 OneBot v11 归档群消息/媒体到 SQLite 与 SHA-256 媒体文件；从不发消息，也不触发 DSH 回合。NowLuma/OneBot 事件经翻译层保留 raw 并标记 origin（`member`/`self`/`official-bot`）；self 与配置的官方机器人消息仍存库（按群+消息 ID 去重）但默认不注入。忽略噪音 ID / 纯 @ / 仅触发词消息按 ID 过滤，绝不按昵称。官方群 openid → OneBot 数字群号映射。
-- 归档群消息通过 `agent.inject` 以每条独立只读上下文条目（非 user source，`qq-group-archive`）**增量**注入；持久化会话游标只发送新消息，新会话/换代/游标被淘汰/DSH `compaction/summary` 时重锚一次有界**50 条种子窗口**。唯一真实用户消息是当前请求。条目紧凑（`[时间] 昵称 (#ID): 正文`、`↪ 昵称 (#ID): …`、`[图片 attachments/archive/...]`），只读/字段语义由提示词/工作区说明统一解释，source 只带 kind/messageId/seq 等定位字段；归档媒体物化到私有工作区；`qq_history` 提供递进有界查询（list/around/details/search；search 必须缩小范围；self/官方机器人需显式包含并标注；仅当前映射群、无群号参数）。
+- 归档群消息通过 `agent.inject` 以每条独立只读上下文条目（非 user source，`qq-group-archive`）**增量**注入；持久化会话游标只发送新消息，新会话/换代/游标被淘汰/DSH `compaction/summary` 时重锚一次有界**50 条种子窗口**。唯一真实用户消息是当前请求；当前请求经 NowLuma 归档后的回声（10 分钟内最新一条文本相同）只在当轮抑制，不会移除更早的相同消息。条目紧凑（`[时间] 昵称 (#ID): 正文`、`↪ 昵称 (#ID): …`、`[图片 attachments/archive/...]`），只读/字段语义由提示词/工作区说明统一解释，source 只带 kind/messageId/seq 等定位字段；归档媒体物化到私有工作区；`qq_history` 提供递进有界查询（list/around/details/search；search 必须缩小范围；self/官方机器人需显式包含并标注；仅当前映射群、无群号参数）。
 - 记忆与换代：`sessionTurnLimit` 默认 50，完成自动换代、旧日志保留；`session_search` 按工作区隔离。映射群归档导出到 `chat-history/onebot/group-<id>.md`。
 - 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不拼接多个 attempt；只有已确认、单 attempt、无工具调用且回合跑满 `firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，拼接结果 === 完整最终文本。
 - 设置页与 `GET /api/qq-bridge` 可观测：归档/跳过计数、最近注入上下文等。
@@ -33,7 +33,7 @@
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
-核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（57 个用例）。
+核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（58 个用例）。
 
 ## 配置
 

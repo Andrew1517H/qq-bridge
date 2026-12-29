@@ -1498,8 +1498,11 @@ export class QqBridge {
       if (message.kind === 'group' && this.llbot !== null) {
         const found = this.llbot.contextForOfficialChat(message.chatId, { workspaceDir: tenant?.dir ?? '' })
         if (found !== null) {
-          llbotContext = typeof found.text === 'string' ? found.text : ''
           archiveEntries = Array.isArray(found.entries) ? found.entries : []
+          // The official bot request is mirrored into the OneBot archive by NowLuma; injecting that
+          // same message here would duplicate the current request as read-only background.
+          archiveEntries = this.excludeTriggeringArchiveEntry(archiveEntries, message)
+          llbotContext = archiveEntries.map((entry) => String(entry?.text ?? '')).join('\n\n')
           archiveGroupId = found.groupId ?? null
           if (llbotContext.length > 0 || archiveEntries.length > 0) {
             this.lastLlbotContext = {
@@ -1617,6 +1620,29 @@ export class QqBridge {
       try { await this.save() } catch (error) { this.report('保存群归档上下文游标失败', error) }
     }
     return { injected, seeded, compactionReset }
+  }
+
+  /**
+   * Remove only the archive echo of the current official request (latest matching text/time),
+   * never older identical messages from the group. The triggering message stays in the archive.
+   */
+  excludeTriggeringArchiveEntry(entries, message) {
+    const list = Array.isArray(entries) ? entries : []
+    const low = (value) => String(value ?? '').replace(/^(?:@\S+\s*)+/u, '').replace(/\s+/gu, ' ').trim().toLowerCase()
+    const ms = (value) => { const n = Number(value); if (!Number.isFinite(n)) return null; return n < 1e11 ? n * 1000 : n }
+    const currentId = String(message?.messageId ?? '')
+    const currentText = low(message?.text)
+    const currentTime = ms(message?.timestamp)
+    let target = null
+    const matches = list.filter((entry) => {
+      if (currentId.length > 0 && String(entry?.messageId ?? '') === currentId) return true
+      if (currentText.length === 0 || low(entry?.sourceText) !== currentText) return false
+      const entryTime = ms(entry?.timestamp)
+      return currentTime !== null && entryTime !== null && Math.abs(entryTime - currentTime) <= 10 * 60 * 1000
+    })
+    if (matches.length === 0) return list
+    target = matches.reduce((latest, entry) => Number(entry?.timestamp ?? 0) >= Number(latest?.timestamp ?? 0) ? entry : latest, matches[0])
+    return list.filter((entry) => entry !== target)
   }
 
   /**

@@ -170,6 +170,33 @@ test('archive context injection is incremental per session and re-anchors after 
   rmSync(dir, { recursive: true, force: true })
 })
 
+test('the current official request echoed into the group archive is not injected a second time', async () => {
+  const ctx = { on: () => () => {}, get: () => undefined }
+  const config = {
+    dshHome: '/tmp/qq-bridge-echo-test',
+    onebot: { enabled: false, groups: [] },
+    replyTimeoutMs: 100,
+    stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 },
+  }
+  const bridge = new QqBridge(ctx, config, () => {})
+  const entries = [
+    { groupId: '123', messageId: 'older', seq: '1', timestamp: 1700000000000, userId: '7', senderName: 'Alice', types: ['text'], sourceText: '上一句', text: '[2026-01-01 00:00] Alice (#7): 上一句' },
+    { groupId: '123', messageId: 'echo', seq: '2', timestamp: 1700000005000, userId: '8', senderName: 'Bob', types: ['text'], sourceText: '你现在能干什么', text: '[2026-01-01 00:00] Bob (#8): 你现在能干什么' },
+  ]
+  ;(bridge as any).llbot = { contextForOfficialChat: () => ({ groupId: '123', text: '', messages: 2, entries, truncated: false }) }
+  const seen = []
+  const fakeAgent = { inject: (m) => seen.push(m), followup: () => {} }
+  bridge.ensureAgent = async () => ({ agent: fakeAgent })
+  bridge.buildContent = async () => ({ blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } })
+  bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
+  const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '你现在能干什么', timestamp: 1700000005000 }
+  await bridge.runTurnOnce(message, 'session-echo', { key: 'group:openid-a', dir: '/tmp/chat-echo', sharedDir: null, tierName: 'guest', tier: {}, preset: null })
+  assert.deepEqual(seen.map((item) => item.source.messageId), ['older'])
+  // Only the newest matching echo is removed; older identical messages stay available.
+  const duplicate = { ...entries[1], messageId: 'echo2', timestamp: 1700000004000, text: '[2026-01-01 00:00] Bob (#8): 你现在能干什么' }
+  assert.deepEqual(bridge.excludeTriggeringArchiveEntry([duplicate, ...entries], { text: '你现在能干什么', timestamp: 1700000005000 }).map((e) => e.messageId), ['echo2', 'older'])
+})
+
 test('attachSessionToWorkspace adds the shared workspace to the workspace default environment', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-shared-env-'))
   const dshHome = path.join(dir, 'dsh')
