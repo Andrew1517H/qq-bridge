@@ -234,6 +234,8 @@ export function composeOfficialPrompt(contextText, message, workspaceDir = '', s
     parts.push(block)
   }
   const kindLabel = message.kind === 'c2c' ? 'QQ 私聊消息' : 'QQ 群消息'
+  // 出站能力写进每轮提示，避免模型沿用旧记录回答“桥接不支持附件”；实际发送见 bridge.deliverMedia。
+  parts.push('【出站能力】回复可使用 Markdown；需要附图片或文件时，单独一行写 `[[img: 路径]]`（也认 `[[file: 路径]]`），路径必须在当前工作区或共享工作区且真实存在；图片直接显示，txt/PDF 等作为文件卡片，MP4 按视频、SILK 按语音发送，每轮最多 5 个。不要仅凭旧记录回答“不支持附件”。')
   parts.push(`【当前请求 · 仅按此条用户消息执行】\n【${kindLabel} · 成员 ${message.userId}】\n${message.text}`)
   return parts.join('\n\n')
 }

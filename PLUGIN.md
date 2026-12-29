@@ -7,13 +7,13 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 ## Features
 
 - Gateway WebSocket + REST transport with token refresh and reconnect backoff.
-- One isolated workspace, session, and permission tier per QQ chat; with `perChatWorkspace`, new workspaces are seeded from `workspaceTemplateDir` (persona/knowledge base) and get private `people.md`, `records/` and `chat-history/`. Optional `sharedWorkspacePath` is a validated cross-group shared directory, explicitly non-private.
+- One isolated workspace, session, and permission tier per QQ chat; with `perChatWorkspace`, new workspaces are seeded from `workspaceTemplateDir` (persona/knowledge base) and get private `people.md`, `records/` and `chat-history/`. Optional `sharedWorkspacePath` is a validated cross-group shared directory, explicitly non-private, and is attached to each QQ workspace's DSH environment.
 - Allowlist + 8-character pairing codes; unpaired chats write nothing to disk.
 - In-chat slash commands (`/help` `/status` `/new` `/model` `/think` `/stop`) are handled inside the bridge and never sent to the model.
 - Long replies are split by paragraph/newline; markdown has automatic plain-text fallback; long turns support safe streamed segmentation and interrupt-on-inbound.
-- Inbound image attachments and outbound `[[img: relative/path]]` media delivery, with path/size safety checks.
+- Inbound image attachments and outbound `[[img: relative/path]]` / `[[file: relative/path]]` media delivery with path/size safety checks: images and generic files (file card), MP4 video (file_type 2) and SILK voice (file_type 3), up to 5 per reply; Markdown rendering with automatic plain-text fallback.
 - **Receive-only OneBot group archive** (OneBot v11): archives group messages/media in SQLite plus SHA-256 media files; never sends and never starts DSH turns. Messages from ignored sender ids / self / pure @ mentions / trigger-only noise are filtered by id, never nickname. Mapped official group openid -> OneBot numeric group id.
-- Archived group messages are injected as separate read-only context entries through `agent.inject` with a non-user source kind (`qq-group-archive`); the only real user message is the current request. Each entry carries a read-only marker, sender/metadata and safe local media paths.
+- Archived group messages are injected incrementally as separate read-only context entries through `agent.inject` with a non-user source kind (`qq-group-archive`); a persisted per-session cursor sends only new messages, while a new session, rotation, evicted cursor or DSH `compaction/summary` re-injects the bounded window once. The only real user message is the current request. Each entry carries a read-only marker, sender/metadata and safe local media paths.
 - Memory and rotation: `sessionTurnLimit` (default 50) rotates sessions automatically while old logs remain; `session_search` is scoped by workspace. Mapped history exports to `chat-history/onebot/group-<id>.md`.
 - Safe reply streaming: transient attempt text is never sent before the turn ends; attempts are never concatenated. Only a confirmed single-attempt, tool-call-free final reply of a turn past `firstDelayMs` is split into serial segments that concatenate exactly to the final text.
 - Observability via the settings page and `GET /api/qq-bridge`, including archive archived/skipped counts and last injected context.
@@ -33,7 +33,7 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 | `src/plugin/index.ts` | Plugin entry, Config, `/qq` command and settings API |
 | `src/plugin/client.ts` | DSH settings page client (React, `window.__ModuleLoader__`) |
 
-Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (49 cases).
+Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (52 cases).
 
 ## Configuration
 

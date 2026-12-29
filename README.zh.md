@@ -4,7 +4,7 @@
 
 TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器人提供只读群上下文，并接入 DeepSeek Harness（DSH）。
 
-链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取最近归档，以带只读标记的独立上下文条目注入（非 user source），唯一真实用户消息是当前请求，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。
+链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取归档，以带只读标记的独立上下文条目**增量**注入（新会话/换代/DSH 压缩后重放一次有界窗口；非 user source），唯一真实用户消息是当前请求，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。
 
 ## 模块
 
@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 49 个 node:test 用例
+npm test            # 构建 + 52 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```
@@ -64,9 +64,9 @@ adapter.onNewMessage(async (message) => {
 
 见 [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md)。编译入口是 `dist/plugin/index.js`；`cordis.patch.yml`、`locale/`、`icon.svg` 随包放在根目录。
 
-OneBot 群归档**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填 OneBot 地址、token、允许归档的群/用户、忽略发送者 ID（QQ uid/openid/UIN，绝不按昵称）、触发词与消息类型；群映射每行填 `官方群 openid=OneBot 数字群号`。官方机器人在映射群被 @ 时，最近归档逐条作为独立只读上下文条目（`agent.inject`，非 user source）注入，唯一真实用户消息是当前请求；回复仍走官方机器人 API。
+OneBot 群归档**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填 OneBot 地址、token、允许归档的群/用户、忽略发送者 ID（QQ uid/openid/UIN，绝不按昵称）、触发词与消息类型；群映射每行填 `官方群 openid=OneBot 数字群号`。官方机器人在映射群被 @ 时，新归档消息逐条作为独立只读上下文条目（`agent.inject`，非 user source）按会话游标增量注入，唯一真实用户消息是当前请求；回复仍走官方机器人 API。
 
-每个群/私聊有独立工作区（`perChatWorkspace`）与 DSH 会话：新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立的 `people.md`、`records/`、`chat-history/`。映射群的 OneBot 归档导出到 `chat-history/onebot/group-<id>.md`（旧配置键 `llbot.historyLimit`，默认 500）。可选的 `sharedWorkspacePath` 增加一个跨群共享目录（明确不是私密内容；校验后保证不与 `workspaceRoot` 或 `dshHome` 重叠）。`sessionTurnLimit` 默认 50：完成 50 轮自动换代，旧会话日志保留，可用 `session_search` 在当前工作区按 cwd 隔离搜索。
+每个群/私聊有独立工作区（`perChatWorkspace`）与 DSH 会话：新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立的 `people.md`、`records/`、`chat-history/`。映射群的 OneBot 归档导出到 `chat-history/onebot/group-<id>.md`（旧配置键 `llbot.historyLimit`，默认 500）。可选的 `sharedWorkspacePath` 增加一个跨群共享目录（明确不是私密内容；校验后保证不与 `workspaceRoot` 或 `dshHome` 重叠），并自动挂进每个 QQ 工作区的 DSH environment。出站支持 Markdown、图片、普通文件、MP4 视频和 SILK 语音，用 `[[img: 路径]]` 或 `[[file: 路径]]` 标记，每轮最多 5 个。`sessionTurnLimit` 默认 50：完成 50 轮自动换代，旧会话日志保留，可用 `session_search` 在当前工作区按 cwd 隔离搜索。
 
 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不把多个 attempt 拼接；只有已确认的、单 attempt、无工具调用、且回合已跑满 `stream.firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，其余情况一次性发送最终回复。
 

@@ -6,6 +6,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { MediaStore, sanitizeFileName } from '../core/media.js'
+import { FILE_TYPE_FILE, FILE_TYPE_IMAGE, FILE_TYPE_VIDEO, FILE_TYPE_VOICE, mediaTypeFor } from '../plugin/qq-protocol.js'
+import { extractMediaMarkers } from '../plugin/bridge.js'
 
 test('media store rejects unsafe URLs, enforces streaming size limit and sanitizes names', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-media-'))
@@ -79,4 +81,19 @@ test('built client is a classic script that registers the settings section and h
   const en = JSON.parse(read('locale/en.json'))
   const zh = JSON.parse(read('locale/zh.json'))
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort())
+})
+
+test('outbound media detection covers images, files, mp4 video, silk voice and file marker aliases', () => {
+  const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const mp4 = Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0])
+  const silk = Buffer.from('#!SILK_V3tencent-audio')
+  const silkWithPrefix = Buffer.concat([Buffer.from([0x02]), silk])
+  assert.deepEqual(mediaTypeFor(png), { fileType: FILE_TYPE_IMAGE, kind: 'png' })
+  assert.deepEqual(mediaTypeFor(Buffer.from('%PDF-1.7 fake')), { fileType: FILE_TYPE_FILE, kind: 'file' })
+  assert.deepEqual(mediaTypeFor(mp4), { fileType: FILE_TYPE_VIDEO, kind: 'mp4' })
+  assert.deepEqual(mediaTypeFor(silk), { fileType: FILE_TYPE_VOICE, kind: 'silk' })
+  assert.deepEqual(mediaTypeFor(silkWithPrefix), { fileType: FILE_TYPE_VOICE, kind: 'silk' })
+  const marked = extractMediaMarkers('正文\n[[file: a.pdf]]\n[[img: b.png]]\n[[附件：c.txt]]\n[[image: b.png]]')
+  assert.equal(marked.text, '正文')
+  assert.deepEqual(marked.paths, ['a.pdf', 'b.png', 'c.txt'])
 })
