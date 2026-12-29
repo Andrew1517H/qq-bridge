@@ -90,11 +90,13 @@ const oneBotSettingsSchema = schema.object({
   keywordRelay: schema.object({
     enabled: schema.boolean().default(false)
       .description('启用接收端关键词唤醒：映射且官方群已授权时，普通成员消息命中关键词，由接收端账号在群里发一条固定格式的 @ 官方机器人 消息。默认关闭。'),
+    matchMode: schema.string().default('literal')
+      .description('匹配模式：literal = 字面包含（默认，忽略大小写）；regex = JavaScript 正则（flags iu，只匹配正文前 4000 字符；无效表达式忽略）。'),
     keywords: schema.array(schema.string()).default([])
-      .description('唤醒关键词列表（逗号/分号/换行分隔；正文包含任意一个即命中，忽略大小写）。不要与上面的触发词混用。'),
+      .description('唤醒关键词/正则列表（逗号/分号/换行分隔；字面模式按包含匹配，正则模式每条作为表达式；忽略大小写）。不要与上面的触发词混用。'),
     cooldownSeconds: schema.number().default(30).min(0).max(3600)
       .description('同一个群的唤醒冷却秒数（0-3600，默认 30），避免重复刷屏。'),
-  }).default({ enabled: false, keywords: [], cooldownSeconds: 30 })
+  }).default({ enabled: false, matchMode: 'literal', keywords: [], cooldownSeconds: 30 })
     .description('可选的关键词唤醒：仅当官方机器人在群内被 @ 时才会触发官方回合；接收端代发的唤醒消息文字固定，模型输出仍只走官方 API。目标为 officialBotIds 中第一个数字 QQ 号。'),
   ignoreSelf: schema.boolean().default(true)
     .description('默认不把 OneBot 自身消息（self_id 或 post_type=message_sent）注入群上下文；消息仍会归档并标记为 self。关闭此项会连同 self/官方机器人一起注入，仅用于兼容旧行为。'),
@@ -112,7 +114,7 @@ const oneBotSettingsSchema = schema.object({
   maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
 }).default({
   enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
-  dataDir: '', groups: [], users: [], ignoreUserIds: [], officialBotIds: [], ignoreSenders: [], triggerWords: [], keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 30 }, ignoreSelf: true,
+  dataDir: '', groups: [], users: [], ignoreUserIds: [], officialBotIds: [], ignoreSenders: [], triggerWords: [], keywordRelay: { enabled: false, matchMode: 'literal', keywords: [], cooldownSeconds: 30 }, ignoreSelf: true,
   messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
   groupMap: '',
   context: { limit: 50, maxChars: 12000, includeMediaPaths: true }, historyLimit: 500, maxMediaBytes: 20 * 1024 * 1024,

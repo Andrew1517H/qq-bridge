@@ -74,7 +74,7 @@
       #     ignoreUserIds: []         # 忽略发送者 ID（QQ uid/openid/UIN，不是昵称；ignoreSenders 别名合并）
       #     ignoreSenders: []         # 顶层同名键也会合并进来
       #     triggerWords: []          # 剥离 @ 后只含这些触发词则跳过
-      #     keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 30 }  # 可选：普通成员消息命中关键词时，接收端代发一条固定 @ 官方机器人唤醒消息
+      #     keywordRelay: { enabled: false, matchMode: 'literal', keywords: [], cooldownSeconds: 30 }  # 可选关键词唤醒；matchMode: literal（默认）或 regex
       #     ignoreSelf: true          # 忽略 self_id / message_sent
       #     messageTypes: [text, image, sticker, record, video, file, forward, other]
       #     groupMap: 'officialGroupOpenid=123456789'  # 官方群 openid -> OneBot 数字群号，每行一条

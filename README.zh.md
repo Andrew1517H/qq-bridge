@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 67 个 node:test 用例
+npm test            # 构建 + 68 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```
@@ -64,7 +64,7 @@ adapter.onNewMessage(async (message) => {
 
 见 [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md)。编译入口是 `dist/plugin/index.js`；`cordis.patch.yml`、`locale/`、`icon.svg` 随包放在根目录。
 
-OneBot 群归档默认**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填写 OneBot 地址、token、归档群/用户、忽略的噪音 ID、官方机器人账号 ID（`officialBotIds`）、触发词与消息类型，并在「群映射」中每行填 `官方群 openid=OneBot 数字群号`。可选**关键词唤醒**默认关闭：开启后，在已映射且官方群已授权的群里，普通成员消息只要包含任一关键词，接收端就用 OneBot `send_group_msg` 代发一条固定格式的 @ 唤醒消息；目标取 `officialBotIds` 中第一个数字 QQ 号；已 @ 官方机器人的消息不重复唤醒；同群按 `cooldownSeconds`（0-3600，默认 30）冷却。模型输出仍只通过官方机器人 API 发送。
+OneBot 群归档默认**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填写 OneBot 地址、token、归档群/用户、忽略的噪音 ID、官方机器人账号 ID（`officialBotIds`）、触发词与消息类型，并在「群映射」中每行填 `官方群 openid=OneBot 数字群号`。可选**关键词唤醒**默认关闭：开启后，在已映射且官方群已授权的群里，普通成员消息命中所配关键词（默认按字面包含；可选正则模式，忽略大小写、只匹配正文前 4000 字符、无效表达式不命中）时，接收端就用 OneBot `send_group_msg` 代发一条固定格式的 @ 唤醒消息；目标取 `officialBotIds` 中第一个数字 QQ 号；已 @ 官方机器人的消息不重复唤醒；同群按 `cooldownSeconds`（0-3600，默认 30）冷却。模型输出仍只通过官方机器人 API 发送。
 
 每个群/私聊有独立工作区（`perChatWorkspace`）与 DSH 会话：新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立的 `people.md`、`records/`、`chat-history/`、`attachments/`。映射群的 OneBot 归档导出到 `chat-history/onebot/group-<id>.md`（旧配置键 `llbot.historyLimit`，默认 500）。收到的图片/文件都下载到当前聊天私有工作区（`attachments/incoming/`；归档媒体按需物化到 `attachments/archive/`），manifest 记录来源/消息ID/文件名/MIME/大小/SHA-256/状态和 self/官方机器人标记；附件绝不写入共享区。模型用 `qq_history` 只读工具递进查询**当前聊天映射的群数据库**（list/around/details/search；search 必须缩小时间/发送者/类型/锚点范围，不做全库全文扫描；默认不含 self/官方机器人，显式包含时标注 `[自己]`/`[官方机器人]`；不接受群号参数，不查询共享区或其他群）。可选的 `sharedWorkspacePath` 是跨群共享的**可写**任务/素材工作区（明确不是私密内容；校验后不与 `workspaceRoot` 或 `dshHome` 重叠），自动挂进每个 QQ 工作区的 DSH environment；每轮路由默认 `private`（共享区只读参考，写共享被 guard 拒绝），仅明确跨群/共享需求才 `shared`；群聊/聊天记录/people.md/records/attachments/隐私数据永不写共享区。出站支持 Markdown、图片、普通文件、MP4 视频和 SILK 语音，用 `[[img: 路径]]` 或 `[[file: 路径]]` 标记，每轮最多 5 个。`sessionTurnLimit` 默认 50：完成 50 轮自动换代，旧会话日志保留，可用 `session_search` 在当前工作区按 cwd 隔离搜索。
 
