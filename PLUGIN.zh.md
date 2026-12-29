@@ -27,20 +27,34 @@
 | `src/plugin/reply-stream.ts` | 纯函数：每回合流状态、attempt 去重/排序与安全分段 |
 | `src/plugin/qq-commands.ts` | QQ 侧斜杠命令（含模型与推理强度选择） |
 | `src/plugin/tenancy.ts` | 每聊天工作区派生、共享工作区校验、权限 guard、工作区/聊天记录说明 |
+| `src/plugin/paths.ts` | 统一路径模板、外部实例配置读取、路径校验与安全默认值 |
 | `src/plugin/qq-onboard.ts` | 配对引导的纯协议部分 |
 | `src/plugin/llbot-service.ts` | OneBot 群归档服务（保持旧文件名）：接收过滤、忽略规则、归档统计、群映射与官方机器人上下文读取（无发送方法） |
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
-核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（39 个用例）。
+核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（49 个用例）。
 
 ## 配置
 
 DSH 凭据引用使用 `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`；归档 token 默认使用 `LLBOT_ACCESS_TOKEN`（保留旧凭据名，CLI 也接受 `ONEBOT_ACCESS_TOKEN`）；不要把明文写进仓库或 profile。配置键与默认值由 `src/plugin/index.ts` 的 `Config` 定义，`cordis.patch.yml` 有说明：工作区路径、`sharedWorkspacePath`、权限档、markdown、安全流式、附件、图片、超时、`interruptOnInbound`、`onebot`/`llbot` 的 groups/users/ignoreUserIds/ignoreSenders/triggerWords/ignoreSelf/messageTypes/groupMap/context。设置页 zh/en 文案集中在 `STRINGS`，渲染代码只引用键。
 
+### 路径配置
+
+全部路径字段都可由 `src/plugin/paths.ts` 解析：`dshHome`、`instanceRoot`、`dataRoot`、`settingsFile`、`legacySettingsFile`、`stateFile`、`archiveDir`、`legacyArchiveDir`、`mediaDir`、`workspacePath`、`workspaceRoot`、`workspaceTemplateDir`、`sharedWorkspacePath`、`chatHistoryDir`（每个聊天工作区内的相对子路径，默认 `chat-history/onebot`；`onebot.dataDir` 仍作为 `archiveDir` 的旧别名）。内置默认值只含占位符/相对子路径，例如 `dataRoot: ${dshHome}/qq-bridge`、`settingsFile: ${dataRoot}/onebot-settings.json`、`stateFile: ${dataRoot}/state.json`、`archiveDir: ${dataRoot}/onebot`、`workspaceRoot: ${instanceRoot}/workspaces`；未配置 `workspaceRoot` 时沿用 `workspacePath`。程序内不写死任何机器绝对路径。
+
+模板支持 `${dshHome}`、`${home}`、`${configDir}`、`${instanceRoot}`、其余路径字段名，以及 `${DSH_HOME}`、`${INSTANCE_ROOT}`、`${DATA_ROOT}`、`${ARCHIVE_DIR}`、`${MEDIA_DIR}`、`${SHARED_WORKSPACE}` 等大写别名；`~` 展开为 home。相对路径按实例配置文件所在目录解析。未定义变量、空值/非绝对路径/格式非法/含控制字符、变量循环引用、共享工作区与 `workspaceRoot` 或 `dshHome` 重叠/包含都会给出明确错误。解析后的真实绝对路径仍继续走 tenancy 的共享工作区校验与权限 guard。
+
+实例相关值放在仓库外的独立文件中：把 [instance.example.yaml](instance.example.yaml) 复制到 `${DSH_HOME}/qq-bridge/instance.yaml`（也接受 `.yml`/`.json`），或设置 `QQ_BRIDGE_INSTANCE_CONFIG=/absolute/path/to/instance.yaml`。该文件可独立修改，无需改源码。路径字段优先级：环境变量（`DSH_HOME`、`QQ_BRIDGE_INSTANCE_ROOT`/`INSTANCE_ROOT`）> 实例配置文件 > profile 配置 > 安全内置默认值。实例文件里的非路径键（如 `perChatWorkspace`、`ignoreSenders`、`onebot.*`、`permissions.*`）会深度合并覆盖 profile。未显式设置 `QQ_BRIDGE_INSTANCE_CONFIG` 时，按当前 `dshHome`（`DSH_HOME` > profile `dshHome` > `~/.dsh`）查找默认实例文件。
+
+部署配置同样放在仓库外，由 `scripts/deploy-plugin.sh` 读取 [deploy.env.example](deploy.env.example)（默认查找 `${DSH_HOME}/qq-bridge/deploy.env`，再退到检出目录中未跟踪的 `deploy.env`；`DEPLOY_ENV` 可指定显式文件）。必填 `PLUGIN_DIR`；支持 `REPO_DIR`、`PACKAGE_NAME`、`DSH_HOME`、`DSH_SERVICE`、`BACKUP_DIR`、`STAGE_ROOT`、`RUN_TESTS`、`RESTART`、`PULL`。显式环境变量优先于配置文件。脚本保留测试、备份、暂存/原子替换、包身份重命名和重启失败回滚行为。
+
 ## 兼容与迁移
 
-- 旧的 `llbot-settings.json`、旧配置键 `llbot`、`LLBOT_ACCESS_TOKEN`、旧归档目录 `<dshHome>/qq-bridge/llbot`、旧归档 DB、旧工作区会话与旧 `chat-history/llbot/` 文件都保留。新设置保存到 `onebot-settings.json` 并镜像写旧设置文件，便于回滚。
+- 旧的 `llbot-settings.json`、旧配置键 `llbot`、`LLBOT_ACCESS_TOKEN`、旧归档目录 `${DATA_ROOT}/llbot`、旧归档 DB、旧工作区会话与旧 `chat-history/llbot/` 文件都保留。新设置保存到 `onebot-settings.json` 并镜像写旧设置文件，便于回滚。
+- 外部实例配置迁移：把 `instance.example.yaml` 的占位符复制到 `${DSH_HOME}/qq-bridge/instance.yaml`（或 `QQ_BRIDGE_INSTANCE_CONFIG` 指定文件），将旧 profile 的路径值填入；实例文件、环境变量覆盖、profile 兼容与安全默认值按文档优先级生效。规范新目录 `archiveDir`（默认 `${DATA_ROOT}/onebot`）存在时优先使用；不存在时沿用旧 `legacyArchiveDir`（默认 `${DATA_ROOT}/llbot`）及其 `messages.sqlite`/媒体。不自动搬移或删除数据。设置/状态文件、旧设置回退与旧会话继续兼容；`chatHistoryDir` 默认 `chat-history/onebot`，旧 `chat-history/llbot/` 导出不动。
+- 回滚：保留旧插件目录（部署脚本会留下 `${PLUGIN_DIR}.pre-<timestamp>`），恢复旧目录与旧的外部 `deploy.env`/`instance.yaml` 后重启 DSH 服务。部署会重启 DSH 并轮换 Web 登录令牌。
+- 迁移验证：先跑 `npm test`；需要时以 `RUN_TESTS=1 RESTART=0` 先部署，确认 `GET /api/qq-bridge` 的 `paths` 指向预期实例位置，确认设置/状态/归档文件可读取（或旧目录回退生效），并在启用真实 QQ 流量前确认共享工作区边界。
 - 新规范名：`onebot` 配置别名、`setOneBotSettings` action、`connectOneBot`/`stopOneBot`/`onebotSnapshot`、`OneBotArchiveService`、`normalizeOneBotSettings`、`shouldArchiveOneBotMessage`、`resolveOneBotGroupId`；旧别名继续可用。
 - 忽略规则上线前的旧归档不会自动删除；运维可选择从本地 SQLite 清理已知官方机器人记录，不重灌归档。
 

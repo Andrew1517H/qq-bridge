@@ -1,6 +1,6 @@
 // @ts-nocheck — legacy plugin code migrated from JavaScript; typed API wrappers live in src/core.
 /**
- * `@local/dsh-qq-bridge-r29` 的 Host 半边入口：把 QQ 官方机器人接到 DSH 会话上。
+ * `@local/dsh-qq-bridge` 的 Host 半边入口：把 QQ 官方机器人接到 DSH 会话上。
  *
  * 分层（照搬 Hermes 网关的取向：平台差异全在协议层，核心只做一条链）：
  *
@@ -21,12 +21,15 @@
  * change them in `cordis.patch.yml`；the user's patch layer survives upgrades」。
  */
 
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
 import schema from '@deepseek-ai/schemastery'
 import { QqBridge } from './bridge.js'
 import { resolveTiers } from './tenancy.js'
 import { normalizeOneBotSettings } from './llbot-service.js'
+import {
+  preparePathConfig,
+  DEFAULT_PATH_TEMPLATES,
+  DEFAULT_CHAT_HISTORY_DIR,
+} from './paths.js'
 
 /** 仅供单测构造使用的再导出：插件入口是下面的 `apply`，这个类不是入口。 */
 export { QqBridge }
@@ -54,18 +57,6 @@ const DEFAULT_CLIENT_SECRET_REF = 'QQ_BOT_CLIENT_SECRET'
 const DEFAULT_REPLY_TIMEOUT_MS = 600_000
 
 /**
- * `$DSH_HOME` 的默认位置。
- *
- * 保留 config.dshHome 与 `DSH_HOME` 两个入口（顺序：配置 → 环境变量 → `~/.dsh`）；
- * 除此之外**不再新增任何隐藏的环境变量入口**。状态文件落在 `<dshHome>/qq-bridge/state.json`。
- * @returns 绝对路径形式的 DSH home。
- */
-function defaultDshHome() {
-  const fromEnv = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
-  return resolve(fromEnv.length > 0 ? fromEnv : join(homedir(), '.dsh'))
-}
-
-/**
  * 这一行的配置契约（native Schemastery，`Config.listConfigs` 会投影出 JSON Schema）。
  *
  * 键与 `readConfig` 的返回逐一对应；每个键都有中文 `.description()`。
@@ -83,7 +74,7 @@ const oneBotSettingsSchema = schema.object({
   accessTokenRef: schema.string().default('LLBOT_ACCESS_TOKEN')
     .description('OneBot 群归档 access token 在 DSH 凭据服务里的引用名（默认保留旧名 LLBOT_ACCESS_TOKEN 以兼容已有部署）；页面里填 token 会写入这里指向的凭据，不写进设置文件或仓库。'),
   dataDir: schema.string().default('')
-    .description('OneBot 群归档目录（SQLite + media）；留空默认 <dshHome>/qq-bridge/onebot（若旧 <dshHome>/qq-bridge/llbot 已存在则继续沿用旧目录与历史归档）。'),
+    .description('OneBot 群归档目录（SQLite + media，旧兼容别名）；留空时使用顶层 archiveDir（默认 ${dataRoot}/onebot）。也支持 ${dshHome}/${home}/${configDir}/${instanceRoot} 占位符；相对路径按实例配置文件所在目录解析。旧 llbot 目录存在且默认新目录不存在时继续沿用旧目录。'),
   groups: schema.array(schema.string()).default([])
     .description("允许归档的 QQ 群号列表；空数组=不归档任何群，['*']=全部群。也可以写 '123456,789012' 这样的字符串。"),
   users: schema.array(schema.string()).default([])
@@ -166,14 +157,16 @@ export const Config = schema.object({
     .description('回复的实时分段发送。分段状态只在回合进行中存在，结束即清；失败的分段只上报、不重试。'),
   interruptOnInbound: schema.boolean().default(true)
     .description('同一个聊天上一轮还在跑时，新消息进来先 cancel 掉旧回合再排队：长回合不再挡住用户的下一句话。cancel 不到（没在跑 / 服务缺失）就静默跳过。'),
-  workspacePath: schema.string().default(process.cwd())
-    .description('全部聊天共用的工作目录（perChatWorkspace 关闭时）；开启后只作为 workspaceRoot 的兜底。默认是 Host 进程的 cwd。'),
+  workspacePath: schema.string().default(DEFAULT_PATH_TEMPLATES.workspacePath)
+    .description('全部聊天共用的工作目录（perChatWorkspace 关闭时）；开启后只作为 workspaceRoot 的兜底。默认 ${instanceRoot}/workspace。支持 ${dshHome}/${home}/${configDir}/${instanceRoot} 等占位符和 ~；相对路径按实例配置文件所在目录解析。'),
   perChatWorkspace: schema.boolean().default(false)
-    .description('每个 QQ 聊天一个独立工作区目录：各自的项目记忆、AGENTS.md 与文件互不可见。关闭时全部聊天共用 workspacePath（= r19 的行为）。'),
-  workspaceRoot: schema.string()
-    .description('开启 perChatWorkspace 后，每个聊天的工作区落在 <root>/<kind>-<id>；省略时用 workspacePath。'),
+    .description('每个 QQ 聊天一个独立工作区目录：各自的项目记忆、AGENTS.md 与文件互不可见。关闭时全部聊天共用 workspacePath。'),
+  workspaceRoot: schema.string().default('')
+    .description('开启 perChatWorkspace 后，每个聊天的工作区落在 <root>/<kind>-<id>；省略时沿用 workspacePath。支持占位符和 ~；相对路径按实例配置文件所在目录解析。'),
   workspaceTemplateDir: schema.string().default('')
-    .description('新聊天工作区的初始化模板目录（例如放 AGENTS.md、frog-lore/、kb/）；创建时复制进工作区。每个聊天自己的 people.md、records/、chat-history/ 单独生成，不共享。'),
+    .description('新聊天工作区的初始化模板目录（例如放 AGENTS.md、frog-lore/、kb/）；创建时复制进工作区。默认留空。支持占位符和 ~；相对路径按实例配置文件所在目录解析。每个聊天自己的 people.md、records/、chat-history/ 单独生成，不共享。'),
+  chatHistoryDir: schema.string().default(DEFAULT_CHAT_HISTORY_DIR)
+    .description('每个聊天工作区内的聊天记录相对子路径（默认 chat-history/onebot，映射群归档导出到 <chatHistoryDir>/group-<id>.md）。只能是工作区内的相对子路径，不能是绝对路径、占位符或包含 ..。'),
   sessionTurnLimit: schema.number().default(50)
     .description('每个聊天的当前会话完成多少轮后自动换代（旧会话保留可 search）；0 = 关闭。'),
   agentPreset: schema.string()
@@ -204,10 +197,26 @@ export const Config = schema.object({
     .description('允许模型用独占一行的 `[[img: 相对路径]]` 标记把工作区里的图片/文件发到 QQ（分片上传本地文件 + msg_type 7 富媒体消息）。关掉后标记会被剥掉但不发送。'),
   maxMediaBytes: schema.number().default(20 * 1024 * 1024)
     .description('出站单个文件的上限（字节）。图片另有平台软限 20MB，超过会被 QQ 降级成文件卡片；这个键拦的是更早一步——超过就不上传、直接报失败。'),
-  dshHome: schema.string().default(defaultDshHome())
-    .description('DSH 的 home 目录；状态文件落在 <dshHome>/qq-bridge/state.json。默认依次取 config.dshHome → 环境变量 DSH_HOME → ~/.dsh，这是本插件唯一会读的环境变量。'),
+  dshHome: schema.string().default('')
+    .description('DSH 的 home 目录；状态文件默认 ${dataRoot}/state.json。默认优先级：DSH_HOME 环境变量 > 外部实例配置 > profile 配置 > ~/.dsh。支持 ${home}/${configDir}/${instanceRoot} 等占位符和 ~；相对路径按实例配置文件所在目录解析。'),
+  instanceRoot: schema.string().default('')
+    .description('实例部署根目录；省略时等于解析后的 dshHome。支持 ${home}/${configDir}/${dshHome} 等占位符和 ~；相对路径按实例配置文件所在目录解析。设置后可在其他路径中用 ${instanceRoot} / ${INSTANCE_ROOT} 引用。'),
+  dataRoot: schema.string().default(DEFAULT_PATH_TEMPLATES.dataRoot)
+    .description('插件数据根目录（默认 ${dshHome}/qq-bridge）；settingsFile/legacySettingsFile/stateFile/archiveDir/legacyArchiveDir 的默认父目录。支持占位符和 ~；相对路径按实例配置文件所在目录解析。'),
+  settingsFile: schema.string().default(DEFAULT_PATH_TEMPLATES.settingsFile)
+    .description('OneBot 群归档设置文件（默认 ${dataRoot}/onebot-settings.json）；首次读取缺失时兼容读取 legacySettingsFile。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
+  legacySettingsFile: schema.string().default(DEFAULT_PATH_TEMPLATES.legacySettingsFile)
+    .description('旧版群归档设置文件（默认 ${dataRoot}/llbot-settings.json），仅作兼容读取和保存镜像。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
+  stateFile: schema.string().default(DEFAULT_PATH_TEMPLATES.stateFile)
+    .description('白名单/配对码/聊天映射状态文件（默认 ${dataRoot}/state.json）。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
+  archiveDir: schema.string().default(DEFAULT_PATH_TEMPLATES.archiveDir)
+    .description('OneBot 归档目录（SQLite messages.sqlite + media；默认 ${dataRoot}/onebot；onebot.dataDir 是旧别名）。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
+  legacyArchiveDir: schema.string().default(DEFAULT_PATH_TEMPLATES.legacyArchiveDir)
+    .description('旧版 llbot 归档目录（默认 ${dataRoot}/llbot）；默认新归档目录不存在时按既有规则回退读取旧目录与历史归档，不自动搬移/删除。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
+  mediaDir: schema.string().default(DEFAULT_PATH_TEMPLATES.mediaDir)
+    .description('归档媒体目录（默认 ${archiveDir}/media；留空/默认时随实际归档目录使用 <dataDir>/media）。支持占位符/~；相对路径按实例配置文件所在目录解析。'),
   sharedWorkspacePath: schema.string().default('')
-    .description('可选的共享工作区（绝对路径）：perChatWorkspace 下所有已授权聊天可读写这个目录（跨群可见，不是私密内容）；不能与 workspaceRoot 重叠，不能指向 /、dshHome 或包含 dshHome。留空=不启用。'),
+    .description('可选的共享工作区：perChatWorkspace 下所有已授权聊天可读写这个目录（跨群可见，不是私密内容）；支持占位符/~；相对路径按实例配置文件所在目录解析。不能与 workspaceRoot 或 dshHome 重叠/互相包含，不能指向文件系统根或相对点路径；配置解析阶段会给出明确错误。留空=不启用。'),
   ignoreSenders: schema.array(schema.string()).default([])
     .description('顶层忽略发送者 ID 列表（QQ uid / openid / UIN，不是昵称）；与 OneBot 群归档的 ignoreUserIds/ignoreSenders 合并，用于过滤官方机器人自身或噪音账号。'),
   llbot: oneBotSettingsSchema,
@@ -271,10 +280,29 @@ export function readCommands(raw, fallback) {
  * 只有在调用者给的值连 schema 都过不了（例如类型写错、或绕过了 Loader 的校验）时，才退回
  * 「全默认值 + 原样覆盖」，再逐项规范化——也就是说 `readConfig` 只是兜底，语义与 schema 一致。
  * @param raw - 行的 `config` 值。
+ * @param options - 测试/嵌入用的环境覆盖（env / home / cwd / instanceConfigPath）。
  * @returns 解析后的配置。
  */
-export function readConfig(raw) {
-  const config = raw !== null && typeof raw === 'object' ? raw : {}
+export function readConfig(raw, options = {}) {
+  const rawInput = raw !== null && typeof raw === 'object' ? raw : {}
+  const prepared = preparePathConfig({
+    rawConfig: rawInput,
+    env: options.env,
+    home: options.home,
+    cwd: options.cwd,
+    instanceConfigPath: options.instanceConfigPath,
+  })
+  const config = prepared.config
+  // YAML block/inline lists may carry numeric ids; schema string arrays accept only strings.
+  const stringifyArray = (value) => Array.isArray(value) ? value.map((entry) => String(entry ?? '').trim()).filter((entry) => entry.length > 0) : value
+  for (const key of ['ignoreSenders', 'allowFrom']) {
+    if (Array.isArray(config[key])) config[key] = stringifyArray(config[key])
+  }
+  if (config.onebot !== null && typeof config.onebot === 'object' && !Array.isArray(config.onebot)) {
+    for (const key of ['ignoreSenders', 'ignoreUserIds', 'groups', 'users', 'triggerWords', 'messageTypes']) {
+      if (Array.isArray(config.onebot[key])) config.onebot[key] = stringifyArray(config.onebot[key])
+    }
+  }
   const fallback = Config({})
   let seeded
   try {
@@ -329,13 +357,14 @@ export function readConfig(raw) {
       }
     })(),
     interruptOnInbound: seeded.interruptOnInbound !== false,
-    workspacePath: text(seeded.workspacePath) ?? fallback.workspacePath,
+    workspacePath: prepared.paths.workspacePath,
     perChatWorkspace: seeded.perChatWorkspace === true,
     // 没给 workspaceRoot 就退化成共享目录当根（于是每人一个子目录），
     // 而不是退化成 Host 进程的 cwd——那是 checkout 目录，绝不该成为 QQ 的工作区。
-    workspaceRoot: text(seeded.workspaceRoot) ?? text(seeded.workspacePath) ?? fallback.workspacePath,
-    workspaceTemplateDir: text(seeded.workspaceTemplateDir) ?? '',
-    sharedWorkspacePath: text(seeded.sharedWorkspacePath) ?? '',
+    workspaceRoot: prepared.paths.workspaceRoot,
+    workspaceTemplateDir: prepared.paths.workspaceTemplateDir,
+    sharedWorkspacePath: prepared.paths.sharedWorkspacePath,
+    chatHistoryDir: prepared.paths.chatHistoryDir,
     sessionTurnLimit: (() => {
       const n = Number(seeded.sessionTurnLimit)
       if (!Number.isFinite(n) || n < 0) return 50
@@ -350,7 +379,17 @@ export function readConfig(raw) {
     // 图片附件：下载后存成 DSH 的持久图片并放进用户消息，模型就能看见了。
     attachments: seeded.attachments !== false,
     maxImageBytes: positive(seeded.maxImageBytes, fallback.maxImageBytes),
-    dshHome: resolve(text(seeded.dshHome) ?? fallback.dshHome),
+    dshHome: prepared.paths.dshHome,
+    instanceRoot: prepared.paths.instanceRoot,
+    dataRoot: prepared.paths.dataRoot,
+    settingsFile: prepared.paths.settingsFile,
+    legacySettingsFile: prepared.paths.legacySettingsFile,
+    stateFile: prepared.paths.stateFile,
+    archiveDir: prepared.paths.archiveDir,
+    legacyArchiveDir: prepared.paths.legacyArchiveDir,
+    mediaDir: prepared.paths.mediaDir,
+    instanceConfigFile: prepared.meta.instanceConfigFile,
+    pathConfig: prepared.meta,
     ignoreSenders: [...(onebotSettings.ignoreUserIds ?? [])],
     // `llbot` 与 `onebot` 指向同一个归一化对象（旧配置键继续兼容）。
     llbot: onebotSettings,

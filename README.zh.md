@@ -13,9 +13,9 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 | `src/core/` | 纯 TS 核心：消息/段类型、SQLite 归档（`node:sqlite`）、SHA-256 内容寻址媒体存储、归档上下文构建、回复分片、GitHub 更新检测。 |
 | `src/adapters/onebot/` | OneBot 11 只读 HTTP 查询与 WebSocket 事件订阅（自动重连、可选 access token）。 |
 | `src/adapters/llbot/` | OneBot 群归档适配器（兼容旧目录/导出名）：归一化 OneBot 11 事件、剥离开头 @ 机器人提及、下载会过期媒体并做 URL/大小/路径安全校验、归档；提供 `buildContext()`。无发送 API。 |
-| `src/plugin/` | DSH 插件（QQ 官方机器人 API v2）：每聊天工作区/权限档隔离、共享工作区边界、斜杠命令、媒体；内置 OneBot 群归档服务与只读上下文注入。 |
+| `src/plugin/` | DSH 插件（QQ 官方机器人 API v2）：每聊天工作区/权限档隔离、共享工作区边界、可配置路径层、斜杠命令、媒体；内置 OneBot 群归档服务与只读上下文注入。 |
 | `src/cli/` | 更新检测、OneBot 就绪探测、独立归档守护进程。 |
-| `src/tests/` | `node --test` 测试：分片、归一化、归档/上下文、媒体安全、更新检测、回复流、上下文角色、共享工作区、忽略规则与客户端构建。 |
+| `src/tests/` | `node --test` 测试：分片、归一化、归档/上下文、媒体安全、更新检测、回复流、上下文角色、共享工作区、忽略规则、路径配置、部署配置与客户端构建。 |
 
 ## 要求
 
@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 39 个 node:test 用例
+npm test            # 构建 + 49 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```
@@ -70,12 +70,20 @@ OneBot 群归档**只收不发**：在 **设置 → QQ 接入 → OneBot 群归�
 
 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不把多个 attempt 拼接；只有已确认的、单 attempt、无工具调用、且回合已跑满 `stream.firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，其余情况一次性发送最终回复。
 
+## 路径配置与迁移
+
+插件的全部路径可配置，支持 `${DSH_HOME}`、`${HOME}`、`${CONFIG_DIR}`、`${INSTANCE_ROOT}`、`${dshHome}`、`${dataRoot}`、`${archiveDir}`、`${SHARED_WORKSPACE}` 等占位符及别名，也支持 `~` 与相对路径；相对路径按实例配置文件所在目录解析。字段：`dshHome`、`instanceRoot`、`dataRoot`、`settingsFile`、`legacySettingsFile`、`stateFile`、`archiveDir`、`legacyArchiveDir`、`mediaDir`、`workspacePath`、`workspaceRoot`、`workspaceTemplateDir`、`sharedWorkspacePath`、`chatHistoryDir`（默认 `chat-history/onebot`）。内置默认值只含字段名与相对子路径；解析后的真实路径仍经过租户安全校验（共享工作区与 `workspaceRoot`/`dshHome` 重叠或包含会给出明确错误并拒绝）。
+
+把 [instance.example.yaml](instance.example.yaml) 复制到仓库外，例如 `${DSH_HOME}/qq-bridge/instance.yaml`（或设置 `QQ_BRIDGE_INSTANCE_CONFIG`），按占位符替换为实例值。优先级：环境变量（`DSH_HOME`、`QQ_BRIDGE_INSTANCE_ROOT`/`INSTANCE_ROOT`）> 实例文件 > profile 配置 > 安全默认值；实例文件里的非路径键会深度合并覆盖 profile。实例文件可独立修改，无需改源码。
+
+迁移：旧的 `llbot-settings.json`、`llbot` 配置键、`LLBOT_ACCESS_TOKEN`、旧 `llbot` 归档目录、旧 `chat-history/llbot/` 导出与旧会话继续可用；默认新 `archiveDir` 不存在时会沿用旧归档目录，不自动搬移或删除任何数据。把旧 profile 里的路径值填入仓库外实例文件，验证后部署；如需回滚，恢复旧插件目录/配置即可。详见 [PLUGIN.zh.md](PLUGIN.zh.md) 与 [docs/onebot-group-archive.md](docs/onebot-group-archive.md)。
+
 协议细节与上线验证清单见 [docs/onebot-group-archive.md](docs/onebot-group-archive.md)。独立 CLI：`npm run onebot:probe -- --group <群号> --wait 30 --count 1`、`npm run onebot:archive`（旧 `llbot:probe`/`llbot:archive` 脚本保留）。
 
 ## CI/CD
 
 - GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 到 `main` 和手动触发时运行 Node 24 `npm ci && npm test` 及密钥模式扫描。
-- CD 显式拉取式：在主机上执行 `bash scripts/deploy-plugin.sh`（`PULL=1` 先拉 `main`）。脚本会测试、备份、替换已部署插件目录并保留 profile 包身份，重启 DSH，失败自动回滚。见 [AGENTS.md](AGENTS.md)。
+- CD 显式拉取式：把 [deploy.env.example](deploy.env.example) 复制到仓库外（例如 `${DSH_HOME}/qq-bridge/deploy.env`，或用 `DEPLOY_ENV` 指定），至少填 `PLUGIN_DIR`，并可按需配置 `REPO_DIR`、`PACKAGE_NAME`、`DSH_HOME`、`DSH_SERVICE`、`BACKUP_DIR`、`STAGE_ROOT`、`RUN_TESTS`、`RESTART`、`PULL`；显式环境变量优先于配置文件。在主机上执行 `bash scripts/deploy-plugin.sh`（`PULL=1` 先拉 `main`）：脚本会测试、备份、替换已部署插件目录并保留 profile 包身份，重启 DSH，失败自动回滚。见 [AGENTS.md](AGENTS.md)。
 - 不发布 npm；通过 git 或固定 commit 依赖。
 
 ## 状态与限制

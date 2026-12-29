@@ -5,6 +5,7 @@ import { LlbotAdapter } from '../adapters/llbot/adapter.js'
 import { stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
 import { renderArchiveMarkdown } from '../core/context.js'
 import { detectContentTypes, stitchSegments } from '../core/segments.js'
+import { normalizeRelativeSubpath } from './paths.js'
 
 /** Message/content types considered by the archive filter. */
 export const ONEBOT_MESSAGE_TYPES = ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other']
@@ -31,7 +32,7 @@ export const DEFAULT_ONEBOT_SETTINGS = {
   /** official QQ group openid -> OneBot numeric group id */
   groupMap: {},
   context: { limit: 30, maxChars: 12000, includeMediaPaths: true },
-  /** How many recent archived messages to export into <workspace>/chat-history/onebot/. 0 disables. */
+  /** How many recent archived messages to export into <workspace>/<chatHistoryDir>/. 0 disables. */
   historyLimit: 500,
   maxMediaBytes: 20 * 1024 * 1024,
 }
@@ -264,18 +265,44 @@ export class OneBotArchiveService {
     this.lastEvent = null
     this.lastSkipReason = null
     this.stats = { seen: 0, archived: 0, skipped: 0 }
+    this.archiveDir = typeof options.archiveDir === 'string' ? options.archiveDir.trim() : ''
+    this.legacyArchiveDir = typeof options.legacyArchiveDir === 'string' ? options.legacyArchiveDir.trim() : ''
+    this.mediaDir = typeof options.mediaDir === 'string' ? options.mediaDir.trim() : ''
+    this.archiveDirExplicit = options.archiveDirExplicit === true
+    this.mediaDirExplicit = options.mediaDirExplicit === true
+    this.chatHistoryDir = normalizeRelativeSubpath(options.chatHistoryDir, { field: 'chatHistoryDir', defaultValue: 'chat-history/onebot' })
   }
 
   resolveDataDir(dshHome) {
-    const configured = String(this.settings.dataDir || '').trim()
-    if (configured.length > 0) return configured
-    const legacy = join(dshHome, 'qq-bridge', 'llbot')
-    const canonical = join(dshHome, 'qq-bridge', 'onebot')
-    // Keep using the existing archive directory (and its messages.sqlite) after upgrade.
-    try {
-      if (existsSync(legacy)) return legacy
-    } catch { /* fall through */ }
+    const settingsData = String(this.settings.dataDir || '').trim()
+    const archive = String(this.archiveDir || '').trim()
+    const legacy = String(this.legacyArchiveDir || '').trim() || (dshHome ? join(dshHome, 'qq-bridge', 'llbot') : '')
+    const canonical = archive || (dshHome ? join(dshHome, 'qq-bridge', 'onebot') : '')
+    // Explicit new top-level archiveDir wins over the legacy UI field; otherwise old settings.dataDir keeps working.
+    if (this.archiveDirExplicit && archive.length > 0) return archive
+    if (settingsData.length > 0) return settingsData
+    if (archive.length > 0) {
+      if (existsSync(archive)) return archive
+      if (legacy.length > 0 && existsSync(legacy)) return legacy
+      return archive
+    }
+    if (dshHome) {
+      const legacyDefault = join(dshHome, 'qq-bridge', 'llbot')
+      const canonicalDefault = join(dshHome, 'qq-bridge', 'onebot')
+      // Existing installations keep reading the old archive directory when the default new path is absent.
+      try {
+        if (existsSync(legacyDefault)) return legacyDefault
+      } catch { /* fall through */ }
+      return canonicalDefault
+    }
     return canonical
+  }
+
+  resolveMediaDir(dshHome, dataDir = '') {
+    const data = dataDir || this.resolveDataDir(dshHome)
+    const configured = String(this.mediaDir || '').trim()
+    if (this.mediaDirExplicit && configured.length > 0) return configured
+    return data ? join(data, 'media') : configured
   }
 
   async start(dshHome) {
@@ -283,6 +310,7 @@ export class OneBotArchiveService {
     if (this.settings.groups.length === 0) return { ok: false, error: '未允许任何群：请在 OneBot 群归档设置里填写要归档的群号，或填 * 允许全部群' }
     if (!this.accessToken) return { ok: false, error: `缺少 OneBot 群归档 access token（凭据名 ${this.settings.accessTokenRef}）` }
     const dataDir = this.resolveDataDir(dshHome)
+    const mediaDir = this.resolveMediaDir(dshHome, dataDir)
     const extraIgnore = Array.isArray(this.settings.ignoreUserIds) ? this.settings.ignoreUserIds : []
     try {
       this.adapter = new LlbotAdapter({
@@ -290,7 +318,7 @@ export class OneBotArchiveService {
         wsUrl: this.settings.wsUrl,
         accessToken: this.accessToken,
         dbPath: join(dataDir, 'messages.sqlite'),
-        mediaDir: join(dataDir, 'media'),
+        mediaDir,
         groupWhitelist: [],
         maxMediaBytes: this.settings.maxMediaBytes,
         reconnectMs: 3000,
@@ -338,7 +366,7 @@ export class OneBotArchiveService {
       this.report('OneBot 群归档事件处理失败', error)
     })
     this.running = true
-    return { ok: true, dataDir, selfId: this.selfId }
+    return { ok: true, dataDir, mediaDir, selfId: this.selfId }
   }
 
   /**
@@ -377,7 +405,7 @@ export class OneBotArchiveService {
   }
 
   /**
-   * Export a mapped OneBot group's recent archive into <workspace>/chat-history/onebot/group-<id>.md.
+   * Export a mapped OneBot group's recent archive into <workspace>/<chatHistoryDir>/group-<id>.md.
    * The file is labelled read-only; archive ingestion itself never writes elsewhere.
    * Returns null when there is no adapter/mapping or historyLimit is 0.
    */
@@ -391,7 +419,7 @@ export class OneBotArchiveService {
       const total = typeof archive?.count === 'function' ? archive.count(groupId) : 0
       const recent = typeof archive?.getRecent === 'function' ? archive.getRecent(groupId, limit) : []
       const messages = Array.isArray(recent) ? [...recent].reverse() : []
-      const file = join(workspaceDir, 'chat-history', 'onebot', `group-${groupId}.md`)
+      const file = join(workspaceDir, ...this.chatHistoryDir.split('/'), `group-${groupId}.md`)
       const content = renderArchiveMarkdown(groupId, messages, {
         includeMediaPaths: true,
         timeZone: 'Asia/Shanghai',
