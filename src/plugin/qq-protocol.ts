@@ -52,8 +52,12 @@ export const MSG_TYPE_TEXT = 0
 export const MSG_TYPE_MARKDOWN = 2
 /** 富媒体消息类型：body 带 `media.file_info`，没有 content 字段。 */
 export const MSG_TYPE_MEDIA = 7
-/** 上传业务类型：1=图片（发送后直接展示），4=文件（发送后是文件卡片）。 */
+/** 上传业务类型：1=图片（发送后直接展示），2=视频（mp4），3=语音（silk），4=文件（发送后是文件卡片）。 */
 export const FILE_TYPE_IMAGE = 1
+/** @see FILE_TYPE_IMAGE */
+export const FILE_TYPE_VIDEO = 2
+/** @see FILE_TYPE_IMAGE */
+export const FILE_TYPE_VOICE = 3
 /** @see FILE_TYPE_IMAGE */
 export const FILE_TYPE_FILE = 4
 /** `md5_10m` 的校验窗口：文件前 10002432 字节（约 9.54MB），服务端规定的固定值。 */
@@ -142,11 +146,11 @@ export function chunkText(text, limit = MAX_MESSAGE_LENGTH) {
 }
 
 /**
- * 按**文件头**决定这个文件该按图片（file_type 1）还是文件（file_type 4）上传。
+ * 按**文件头**决定这个文件该按图片（file_type 1）、视频（2）、语音（3）还是文件（4）上传。
  *
- * 用魔数而不是扩展名：从网上下回来的图经常没有扩展名、或者扩展名是错的，按扩展名会把
+ * 用魔数而不是扩展名：从网上下回来的文件经常没有扩展名、或者扩展名是错的，按扩展名会把
  * 一张真 PNG 当普通文件发出去——对方收到的是文件卡片，不是能直接看的图。平台对
- * file_type=1 认 png/jpg/gif/webp/bmp，其余一律走 file_type=4。
+ * file_type=1 认 png/jpg/gif/webp/bmp，视频只认 mp4（ftyp），语音只认 silk；其余走 file_type=4。
  * @param bytes - 文件字节。
  * @returns `{ fileType, kind }`；`kind` 只用于日志和上报里的人话。
  */
@@ -161,6 +165,15 @@ export function mediaTypeFor(bytes) {
   if (matches(0, 'GIF8')) return { fileType: FILE_TYPE_IMAGE, kind: 'gif' }
   if (matches(0, 'RIFF') && matches(8, 'WEBP')) return { fileType: FILE_TYPE_IMAGE, kind: 'webp' }
   if (matches(0, 'BM')) return { fileType: FILE_TYPE_IMAGE, kind: 'bmp' }
+  if (buffer.length >= 12 && matches(4, 'ftyp')) {
+    const brand = String.fromCharCode(...buffer.subarray(8, 12))
+    if (['isom', 'iso2', 'mp41', 'mp42', 'avc1', 'M4V ', 'dash', 'MSNV', 'f4v '].includes(brand)) {
+      return { fileType: FILE_TYPE_VIDEO, kind: 'mp4' }
+    }
+  }
+  if (matches(0, '#!SILK_V3') || (buffer.length > 9 && buffer[0] === 0x02 && matches(1, '#!SILK_V3'))) {
+    return { fileType: FILE_TYPE_VOICE, kind: 'silk' }
+  }
   return { fileType: FILE_TYPE_FILE, kind: 'file' }
 }
 

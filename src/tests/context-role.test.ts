@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { MessageArchive } from '../core/archive.js'
@@ -98,4 +98,108 @@ test('runTurnOnce injects each archive entry separately with a non-user source a
   assert.equal(followText.includes('ARCHIVE-SECRET'), false)
   assert.equal(followText.includes('背景一'), false)
   assert.equal(followups[0].m.content[0].text, 'request')
+})
+
+test('archive context injection is incremental per session and re-anchors after compaction', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-delta-'))
+  const listeners = new Map()
+  const ctx = {
+    on: (name, fn) => {
+      const set = listeners.get(name) ?? new Set()
+      set.add(fn)
+      listeners.set(name, set)
+      return () => set.delete(fn)
+    },
+  }
+  const config = {
+    dshHome: dir,
+    stateFile: path.join(dir, 'state.json'),
+    onebot: { enabled: false, groups: [] },
+    replyTimeoutMs: 100,
+    stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 },
+  }
+  const entry = (id) => ({
+    groupId: '123', messageId: id, seq: id, timestamp: 1700000000000, userId: '7', senderName: 'Alice', types: ['text'],
+    text: `背景 ${id}`,
+  })
+  let current = [entry('a1'), entry('b2')]
+  const injects = []
+  const agent = {
+    inject: (m) => injects.push(m),
+    followup: () => {},
+    session: { id: 'session-a', seq: 0, readEvents: async () => [] },
+  }
+  const bridge = new QqBridge(ctx, config, () => {})
+  ;(bridge as any).llbot = { contextForOfficialChat: () => ({ groupId: '123', text: '', messages: current.length, entries: current, truncated: false }) }
+  bridge.observeReplies()
+  bridge.ensureAgent = async () => ({ agent })
+  bridge.buildContent = async () => ({ blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, skipped: 0, failed: 0 } })
+  bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
+  const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '当前请求' }
+  const chat = { key: 'group:openid-a', dir: path.join(dir, 'chat'), sharedDir: null, tierName: 'guest', tier: {}, preset: null }
+
+  await bridge.runTurnOnce(message, 'session-a', chat)
+  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2'])
+  const saved = JSON.parse(readFileSync(config.stateFile, 'utf8'))
+  assert.equal(saved.archive['session-a'].cursor, 'b2')
+
+  await bridge.runTurnOnce(message, 'session-a', chat)
+  assert.equal(injects.length, 2)
+
+  current = [entry('a1'), entry('b2'), entry('c3')]
+  await bridge.runTurnOnce(message, 'session-a', chat)
+  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2', 'c3'])
+
+  for (const fn of listeners.get('session/event') ?? []) fn({ id: 'session-a' }, { type: 'compaction/summary' })
+  await bridge.runTurnOnce(message, 'session-a', chat)
+  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2', 'c3', 'a1', 'b2', 'c3'])
+  assert.equal(JSON.parse(readFileSync(config.stateFile, 'utf8')).archive['session-a'].cursor, 'c3')
+
+  // A fresh bridge instance loads the persisted cursor and injects only the next message.
+  const bridge2 = new QqBridge(ctx, config, () => {})
+  await bridge2.load()
+  current = [entry('a1'), entry('b2'), entry('c3'), entry('d4')]
+  ;(bridge2 as any).llbot = { contextForOfficialChat: () => ({ groupId: '123', text: '', messages: current.length, entries: current, truncated: false }) }
+  bridge2.ensureAgent = async () => ({ agent })
+  bridge2.buildContent = bridge.buildContent
+  bridge2.waitForTurnEnd = bridge.waitForTurnEnd
+  await bridge2.runTurnOnce(message, 'session-a', chat)
+  assert.equal(injects.at(-1).source.messageId, 'd4')
+  assert.equal(injects.length, 7)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('attachSessionToWorkspace adds the shared workspace to the workspace default environment', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-shared-env-'))
+  const dshHome = path.join(dir, 'dsh')
+  const work = path.join(dir, 'work')
+  const shared = path.join(dir, 'shared')
+  mkdirSync(work, { recursive: true })
+  mkdirSync(shared, { recursive: true })
+  let setCalls = 0
+  const env = { id: 'env-1', resources: [{ kind: 'dir', path: work }] }
+  const attached = []
+  const workspace = {
+    id: 'ws-1', title: 'QQ 群 test', defaultEnvironmentId: 'env-1',
+    attachSession: async (sessionId) => { attached.push(sessionId) },
+  }
+  const registry = {
+    resolveByPath: async () => workspace,
+    environments: {
+      get: (id) => id === 'env-1' ? env : undefined,
+      setResources: async (_id, resources) => { setCalls += 1; env.resources = resources; return env },
+    },
+  }
+  const ctx = { on: () => () => {}, get: (name) => name === 'workspaceRegistry' ? registry : undefined }
+  const bridge = new QqBridge(ctx, {
+    dshHome, workspaceRoot: work, sharedWorkspacePath: shared, perChatWorkspace: true, attachToWorkspace: true,
+    onebot: { enabled: false, groups: [] },
+  }, () => {})
+  assert.equal(await bridge.attachSessionToWorkspace('s1', 'group:abc', work), true)
+  assert.deepEqual(attached, ['s1'])
+  assert.equal(setCalls, 1)
+  assert.deepEqual(env.resources.map((resource) => resource.path), [work, realpathSync(shared)])
+  assert.equal(await bridge.attachSessionToWorkspace('s1', 'group:abc', work), true)
+  assert.equal(setCalls, 1)
+  rmSync(dir, { recursive: true, force: true })
 })

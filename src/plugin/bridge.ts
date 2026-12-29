@@ -19,7 +19,7 @@
  *   而这条路径只需要回复文本，标记不引入任何新的挂载点，也不受「老会话补不上新工具」影响。
  */
 import { randomUUID } from 'node:crypto'
-import { cp, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { IMAGE_SOFT_LIMIT, QqBotClient, mediaTypeFor } from './qq-protocol.js'
 import { createBindTask, pollBindResult, decryptSecret, BindStatus } from './qq-onboard.js'
@@ -108,12 +108,12 @@ const SIMULATED_PNG = Buffer.from(
 )
 
 /**
- * 出站媒体标记：**整行**只有一个 `[[img: 路径]]`（也认 `image` / `图片`）。
+ * 出站媒体标记：**整行**只有一个 `[[img: 路径]]`（也认 `image` / `图片` / `file` / `文件` / `附件`）。
  *
  * 刻意要求独占一行：模型在正文里顺嘴写一句"我画了张 [[img: x]] 给你"时，不应
  * 触发上传——那种情况更可能是它在描述而非指定附件，误触发会往群里发错东西。
  */
-const MEDIA_MARKER = /^\s*\[\[\s*(?:img|image|图片)\s*[:：]\s*(.+?)\s*\]\]\s*$/u
+const MEDIA_MARKER = /^\s*\[\[\s*(?:img|image|图片|file|文件|附件)\s*[:：]\s*(.+?)\s*\]\]\s*$/u
 
 /** 一条回复里最多认几个媒体标记：防一次回复把几十个文件怼进群里。 */
 const MAX_MEDIA_PER_REPLY = 5
@@ -226,7 +226,7 @@ export class QqBridge {
      * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
      */
     this.streaming = new Map()
-    this.state = { allow: [], pending: {}, chats: {}, generations: {}, turnCounts: {} }
+    this.state = { allow: [], pending: {}, chats: {}, generations: {}, turnCounts: {}, archive: {} }
     this.statePath = typeof config.stateFile === 'string' && config.stateFile.trim().length > 0
       ? config.stateFile.trim()
       : join(dataRoot, 'state.json')
@@ -246,6 +246,8 @@ export class QqBridge {
     this.simulated = []
     /** Dedupe archive entries per turn if a context lookup accidentally returns the same message twice. */
     this.lastInjectedArchiveIds = new Set()
+    /** Session ids whose DSH history was compacted since the last turn; next turn re-anchors the archive window. */
+    this.archiveCompacted = new Set()
     this.sharedWorkspaceWarned = null
     /** QQ 侧命令的计数与最后一条（设置页/快照可见，用来判断命令是不是真的没被识别）。 */
     this.commandCount = 0
@@ -272,6 +274,7 @@ export class QqBridge {
         chats: parsed?.chats !== null && typeof parsed?.chats === 'object' ? parsed.chats : {},
         generations: parsed?.generations !== null && typeof parsed?.generations === 'object' ? parsed.generations : {},
         turnCounts: parsed?.turnCounts !== null && typeof parsed?.turnCounts === 'object' ? parsed.turnCounts : {},
+        archive: parsed?.archive !== null && typeof parsed?.archive === 'object' ? parsed.archive : {},
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
@@ -897,6 +900,12 @@ export class QqBridge {
         }
         return false
       }
+      try {
+        await this.ensureSharedWorkspaceAttached(workspace)
+      } catch (error) {
+        // 共享目录挂载失败不应让会话从侧边栏消失；权限 guard 仍会在工具层限制访问。
+        this.report('把共享工作区登记进 DSH 工作区环境失败（会话仍可使用）', error)
+      }
       await workspace.attachSession(sessionId)
       this.workspaceName = workspace.title
       this.attached.add(sessionId)
@@ -906,6 +915,36 @@ export class QqBridge {
       this.report(`QQ 会话 ${sessionId} 挂进 workspace 失败，它不会出现在侧边栏（会话本身照常可用）`, error)
       return false
     }
+  }
+
+  /**
+   * 把共享工作区追加到 QQ 私人 workspace 的 default environment resources。
+   *
+   * DSH 的 session-environment 会把环境里的“其他目录”注册成额外可写根并告知模型；
+   * 只写进插件 guard/AGENTS 说明不够，workspace UI 和 DSH 沙箱都要看到它。
+   * 只修改插件自己管理的 perChatWorkspace 工作区，不碰共享模式里用户自己的项目。
+   * @param workspace - 已解析的 DSH workspace 对象。
+   * @returns 是否新增了 resource。
+   */
+  async ensureSharedWorkspaceAttached(workspace) {
+    if (this.config.perChatWorkspace !== true) return false
+    const shared = this.sharedWorkspaceDir()
+    if (shared === null) return false
+    const registry = this.ctx.get('workspaceRegistry')
+    const environments = registry?.environments
+    const envId = workspace?.defaultEnvironmentId
+    if (environments === undefined || typeof environments.get !== 'function'
+      || typeof environments.setResources !== 'function'
+      || typeof envId !== 'string' || envId.length === 0) return false
+    const env = environments.get(envId)
+    if (env === undefined || !Array.isArray(env.resources) || env.resources.length === 0) return false
+    await mkdir(shared, { recursive: true })
+    let physical = shared
+    try { physical = await realpath(shared) } catch { /* mkdir above should have created it */ }
+    if (env.resources.some(resource => resource?.kind === 'dir' && (resource.path === shared || resource.path === physical))) return false
+    await environments.setResources(envId, [...env.resources, { kind: 'dir', path: physical }])
+    this.report(`把共享工作区登记进 QQ 工作区环境（${workspace.title ?? workspace.id ?? '未知工作区'}）`)
+    return true
   }
 
   /**
@@ -1378,39 +1417,7 @@ export class QqBridge {
       const settled = this.waitForTurnEnd(sessionId, this.config.replyTimeoutMs)
       // 归档消息逐条作为独立的下一步上下文注入（source.kind 不是 user），
       // 当前请求才是唯一 source.kind === 'user' 的用户消息；注入先于 followup 以便 claim 顺序稳定。
-      this.lastInjectedArchiveIds = new Set()
-      if (archiveEntries.length > 0) {
-        if (typeof agent.inject === 'function') {
-          for (const entry of archiveEntries) {
-            if (!entry || typeof entry.text !== 'string' || entry.text.length === 0) continue
-            const entryId = String(entry.messageId ?? '')
-            if (entryId.length > 0 && this.lastInjectedArchiveIds.has(entryId)) continue
-            if (entryId.length > 0) this.lastInjectedArchiveIds.add(entryId)
-            try {
-              agent.inject({
-                id: randomUUID(),
-                role: 'user',
-                content: [{ type: 'text', text: entry.text }],
-                source: {
-                  kind: 'qq-group-archive',
-                  form: 'recall',
-                  groupId: entry.groupId ?? archiveGroupId,
-                  messageId: entry.messageId ?? null,
-                  seq: entry.seq ?? null,
-                  timestamp: entry.timestamp ?? null,
-                  senderId: entry.userId ?? null,
-                  senderName: entry.senderName ?? null,
-                  types: Array.isArray(entry.types) ? entry.types : [],
-                },
-              })
-            } catch (error) {
-              this.report('注入只读群归档上下文失败，已跳过该条', error)
-            }
-          }
-        } else {
-          this.report(`当前 DSH 不支持 agent.inject，已跳过 ${archiveEntries.length} 条只读群归档上下文（不会混入用户请求）`)
-        }
-      }
+      await this.injectArchiveEntries(agent, sessionId, archiveEntries, archiveGroupId)
       agent.followup({
         id: randomUUID(),
         role: 'user',
@@ -1433,6 +1440,85 @@ export class QqBridge {
       await this.deliver(message, '抱歉，处理你这条消息时我这边出了点问题。').catch(() => {})
       return null
     }
+  }
+
+  /**
+   * 按会话游标增量注入只读群归档上下文。
+   *
+   * - 新会话 / 外部换代 / 压缩后：注入当前有界窗口作为背景锚点；
+   * - 后续轮次：只注入上次最后一条之后的归档消息，避免每轮重放整个窗口；
+   * - 游标持久化在 state.archive[sessionId]，压缩事件由 observeReplies 的 session/event 监听器标记。
+   * 当前请求仍然只由调用方的 followup 投递，注入消息的 source.kind 始终是 qq-group-archive。
+   * @param agent - 目标会话的 DSH agent。
+   * @param sessionId - 目标会话 id（游标键）。
+   * @param archiveEntries - 本轮归档窗口（按时间顺序的只读条目）。
+   * @param archiveGroupId - 归档群号兜底。
+   * @returns `{ injected, seeded, compactionReset }`。
+   */
+  async injectArchiveEntries(agent, sessionId, archiveEntries, archiveGroupId = null) {
+    const entries = Array.isArray(archiveEntries) ? archiveEntries : []
+    if (entries.length === 0) return { injected: 0, seeded: false, compactionReset: false }
+    if (typeof agent.inject !== 'function') {
+      this.report(`当前 DSH 不支持 agent.inject，已跳过 ${entries.length} 条只读群归档上下文（不会混入用户请求）`)
+      return { injected: 0, seeded: false, compactionReset: false }
+    }
+    const archive = this.state.archive !== undefined && this.state.archive !== null && typeof this.state.archive === 'object'
+      ? this.state.archive
+      : (this.state.archive = {})
+    const compactionReset = this.archiveCompacted.delete(sessionId)
+    const previousCursor = !compactionReset && typeof archive[sessionId]?.cursor === 'string' && archive[sessionId].cursor.length > 0
+      ? archive[sessionId].cursor
+      : null
+    let delta = entries
+    let seeded = previousCursor === null
+    if (previousCursor !== null) {
+      const index = entries.findIndex(entry => String(entry?.messageId ?? '') === previousCursor)
+      if (index < 0) {
+        // 游标已被窗口淘汰（或归档被清空/改变）：重放当前窗口，但不回退到旧消息。
+        delta = entries
+        seeded = true
+      } else {
+        delta = entries.slice(index + 1)
+      }
+    }
+    this.lastInjectedArchiveIds = new Set()
+    let injected = 0
+    let lastCursor = previousCursor
+    for (const entry of delta) {
+      if (!entry || typeof entry.text !== 'string' || entry.text.length === 0) continue
+      const entryId = String(entry.messageId ?? '')
+      if (entryId.length > 0 && this.lastInjectedArchiveIds.has(entryId)) continue
+      if (entryId.length > 0) this.lastInjectedArchiveIds.add(entryId)
+      try {
+        agent.inject({
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: entry.text }],
+          source: {
+            kind: 'qq-group-archive',
+            form: 'recall',
+            groupId: entry.groupId ?? archiveGroupId,
+            messageId: entry.messageId ?? null,
+            seq: entry.seq ?? null,
+            timestamp: entry.timestamp ?? null,
+            senderId: entry.userId ?? null,
+            senderName: entry.senderName ?? null,
+            types: Array.isArray(entry.types) ? entry.types : [],
+          },
+        })
+        injected += 1
+        if (entryId.length > 0) lastCursor = entryId
+      } catch (error) {
+        this.report('注入只读群归档上下文失败，已跳过该条', error)
+      }
+    }
+    // 只有真的推进了游标（或压缩重置需要清空游标）才写盘；纯空轮次不产生写入。
+    if (injected > 0 || compactionReset) {
+      if (lastCursor === null) delete archive[sessionId]
+      else archive[sessionId] = { cursor: lastCursor, updatedAt: new Date().toISOString() }
+      try { await this.save() } catch (error) { this.report('保存群归档上下文游标失败', error) }
+    }
+    return { injected, seeded, compactionReset }
   }
 
   /**
@@ -1489,6 +1575,10 @@ export class QqBridge {
    */
   observeReplies() {
     this.ctx.on('session/event', (session, event) => {
+      // DSH compaction 会把旧 surface 换成摘要；标记该会话下一轮必须重新注入有界归档窗口。
+      if (event?.type === 'compaction/summary' && typeof session?.id === 'string') {
+        this.archiveCompacted.add(session.id)
+      }
       const state = this.streaming.get(session.id)
       if (event?.type === 'assistant/message') {
         const blocks = event.data?.message?.content

@@ -4,7 +4,7 @@
 
 TypeScript toolkit that archives QQ group chats through OneBot v11, supplies read-only group context to the official QQ bot, and plugs into DeepSeek Harness (DSH).
 
-Pipeline: a **receive-only OneBot group archive** stores group messages/media in local SQLite. The **official QQ bot** keeps receiving group @ mentions; the DSH plugin maps each official group openid to a OneBot group, injects recent archived messages as separate read-only context entries, and the official bot API sends the reply. The archive never sends messages and never starts DSH turns.
+Pipeline: a **receive-only OneBot group archive** stores group messages/media in local SQLite. The **official QQ bot** keeps receiving group @ mentions; the DSH plugin maps each official group openid to a OneBot group, injects archived messages incrementally as separate read-only context entries (full bounded window on a new session, on rotation, or after DSH compaction), and the official bot API sends the reply. The archive never sends messages and never starts DSH turns.
 
 ## Modules
 
@@ -28,7 +28,7 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 49 node:test cases
+npm test            # build + 52 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```
@@ -64,9 +64,9 @@ Data model: `messages` table (unique per group id + message id; carries seq, sen
 
 See [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md). The compiled entry is `dist/plugin/index.js`; `cordis.patch.yml`, `locale/`, `icon.svg` ship at package root.
 
-The OneBot archive is **receive-only**: in **Settings → QQ 接入 → OneBot 群归档**, fill in OneBot URLs, token, allowed groups/users, ignored sender ids (QQ uid/openid/UIN, never nicknames), trigger words and message types. Add `official group openid=OneBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, each recent archived message is injected as a separate read-only context entry (`agent.inject` with a non-user source kind); the only real user message is the current request. Replies still go through the official bot API.
+The OneBot archive is **receive-only**: in **Settings → QQ 接入 → OneBot 群归档**, fill in OneBot URLs, token, allowed groups/users, ignored sender ids (QQ uid/openid/UIN, never nicknames), trigger words and message types. Add `official group openid=OneBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, new archived messages are injected as separate read-only context entries (`agent.inject` with a non-user source kind), tracked per session by a persisted cursor; the only real user message is the current request. Replies still go through the official bot API.
 
-Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona/knowledge base and get private `people.md`, `records/` and `chat-history/`. Mapped OneBot history is exported to `chat-history/onebot/group-<id>.md` (`llbot.historyLimit`, default 500). Optional `sharedWorkspacePath` adds one cross-group shared directory (explicitly non-private; validated so it never overlaps `workspaceRoot` or `dshHome`). `sessionTurnLimit` defaults to 50: after 50 completed turns the chat rotates to a new session while old session logs remain searchable via `session_search` (scoped per workspace).
+Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona/knowledge base and get private `people.md`, `records/` and `chat-history/`. Mapped OneBot history is exported to `chat-history/onebot/group-<id>.md` (`llbot.historyLimit`, default 500). Optional `sharedWorkspacePath` adds one cross-group shared directory (explicitly non-private; validated so it never overlaps `workspaceRoot` or `dshHome`) and is attached to each QQ workspace's DSH environment. Outbound media supports Markdown, images, generic files, MP4 video and SILK voice via `[[img: path]]` or `[[file: path]]` (up to 5 per reply). `sessionTurnLimit` defaults to 50: after 50 completed turns the chat rotates to a new session while old session logs remain searchable via `session_search` (scoped per workspace).
 
 Reply streaming is safe: transient attempt text is never sent before the turn ends, and attempts are never concatenated. Only a confirmed single-attempt, tool-call-free final reply of a turn that already ran `stream.firstDelayMs` may be split into serial segments; everything else is sent once as the final reply.
 
