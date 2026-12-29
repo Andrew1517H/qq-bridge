@@ -260,6 +260,7 @@ export class GroupContextManager {
       senderName: message.senderName,
       origin: message.origin ?? 'member',
       types: detectContentTypes(message.segments),
+      sourceText: message.text,
       text,
     }))
     let text = entries.length > 0 ? `${header}\n\n${entries.map((entry) => entry.text).join('\n\n')}` : header
