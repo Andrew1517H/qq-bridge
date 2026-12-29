@@ -66,9 +66,9 @@ const DEFAULT_REPLY_TIMEOUT_MS = 600_000
  */
 const oneBotSettingsSchema = schema.object({
   enabled: schema.boolean().default(false)
-    .description('启用 OneBot 群归档（OneBot v11，只收不发）：连接归档允许群的消息和媒体；从不发送消息，也不自行触发 DSH 回合。官方 QQ 机器人被 @ 时按群映射读取只读归档上下文并回复。'),
+    .description('启用 OneBot 群归档（OneBot v11，默认只收不发）：连接归档允许群的消息和媒体；不自行触发 DSH 回合。官方 QQ 机器人被 @ 时按群映射读取只读归档上下文并回复。仅显式开启关键词唤醒时，接收端会代发一条受控的 @ 官方机器人唤醒消息。'),
   apiBase: schema.string().default('http://127.0.0.1:3000')
-    .description('OneBot v11 HTTP 动作地址（默认本机回环 3000）；插件只用它做登录检查，不用来发消息。'),
+    .description('OneBot v11 HTTP 动作地址（默认本机回环 3000）；用于登录检查，以及开启关键词唤醒后调用 send_group_msg 发送唤醒消息。'),
   wsUrl: schema.string().default('ws://127.0.0.1:3001')
     .description('OneBot v11 正向 WebSocket 事件地址（默认本机回环 3001）；token 会以 access_token 查询参数附在 ws URL 上。'),
   accessTokenRef: schema.string().default('LLBOT_ACCESS_TOKEN')
@@ -87,6 +87,15 @@ const oneBotSettingsSchema = schema.object({
     .description('ignoreUserIds 的兼容别名（数组或逗号/空格分隔字符串）；保存时两者同步。'),
   triggerWords: schema.array(schema.string()).default([])
     .description('触发词列表（可选）：剥离 @ 后若正文为空或只由这些触发词构成，则按纯 @ 噪音跳过，不归档、不进上下文。'),
+  keywordRelay: schema.object({
+    enabled: schema.boolean().default(false)
+      .description('启用接收端关键词唤醒：映射且官方群已授权时，普通成员消息命中关键词，由接收端账号在群里发一条固定格式的 @ 官方机器人 消息。默认关闭。'),
+    keywords: schema.array(schema.string()).default([])
+      .description('唤醒关键词列表（逗号/分号/换行分隔；正文包含任意一个即命中，忽略大小写）。不要与上面的触发词混用。'),
+    cooldownSeconds: schema.number().default(30).min(0).max(3600)
+      .description('同一个群的唤醒冷却秒数（0-3600，默认 30），避免重复刷屏。'),
+  }).default({ enabled: false, keywords: [], cooldownSeconds: 30 })
+    .description('可选的关键词唤醒：仅当官方机器人在群内被 @ 时才会触发官方回合；接收端代发的唤醒消息文字固定，模型输出仍只走官方 API。目标为 officialBotIds 中第一个数字 QQ 号。'),
   ignoreSelf: schema.boolean().default(true)
     .description('默认不把 OneBot 自身消息（self_id 或 post_type=message_sent）注入群上下文；消息仍会归档并标记为 self。关闭此项会连同 self/官方机器人一起注入，仅用于兼容旧行为。'),
   messageTypes: schema.array(schema.string()).default(['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'])
@@ -103,11 +112,11 @@ const oneBotSettingsSchema = schema.object({
   maxMediaBytes: schema.number().default(20 * 1024 * 1024).description('单个入站归档媒体的大小上限（字节）。'),
 }).default({
   enabled: false, apiBase: 'http://127.0.0.1:3000', wsUrl: 'ws://127.0.0.1:3001', accessTokenRef: 'LLBOT_ACCESS_TOKEN',
-  dataDir: '', groups: [], users: [], ignoreUserIds: [], officialBotIds: [], ignoreSenders: [], triggerWords: [], ignoreSelf: true,
+  dataDir: '', groups: [], users: [], ignoreUserIds: [], officialBotIds: [], ignoreSenders: [], triggerWords: [], keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 30 }, ignoreSelf: true,
   messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
   groupMap: '',
   context: { limit: 50, maxChars: 12000, includeMediaPaths: true }, historyLimit: 500, maxMediaBytes: 20 * 1024 * 1024,
-}).description('OneBot 群归档（OneBot v11，只收不发）：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取只读上下文；OneBot 从不发消息。设置页可调群/用户/忽略 ID/触发词/消息类型/群映射/上下文。')
+}).description('OneBot 群归档（OneBot v11，默认只收不发）：接收归档群消息/媒体，官方 QQ 机器人回复时按映射读取只读上下文；仅显式开启关键词唤醒时接收端会代发一条受控 @ 唤醒消息。设置页可调群/用户/忽略 ID/触发词/关键词唤醒/消息类型/群映射/上下文。')
 
 export const Config = schema.object({
   enabled: schema.boolean().default(false)
@@ -306,6 +315,10 @@ export function readConfig(raw, options = {}) {
     for (const key of ['ignoreSenders', 'ignoreUserIds', 'officialBotIds', 'groups', 'users', 'triggerWords', 'messageTypes']) {
       if (Array.isArray(config.onebot[key])) config.onebot[key] = stringifyArray(config.onebot[key])
     }
+    const keywordRelay = config.onebot.keywordRelay
+    if (keywordRelay !== null && typeof keywordRelay === 'object' && !Array.isArray(keywordRelay) && Array.isArray(keywordRelay.keywords)) {
+      keywordRelay.keywords = stringifyArray(keywordRelay.keywords)
+    }
   }
   const fallback = Config({})
   let seeded
@@ -432,7 +445,7 @@ export async function apply(ctx, rawConfig) {
   await bridge.refreshCredentialsInfo()
   bridge.observeReplies()
 
-  // OneBot 群归档：与官方 QQ 机器人独立；配置或设置页开启时启动（只收不发）。
+// OneBot 群归档：与官方 QQ 机器人独立；配置或设置页开启时启动（默认只收不发；可显式开启关键词唤醒）。
   if (bridge.llbotSettings?.enabled === true) {
     try {
       const onebotStarted = await bridge.connectOneBot()
@@ -746,7 +759,7 @@ function statusExtras(snapshot) {
   }
   const onebot = snapshot.onebot ?? snapshot.llbot
   if (onebot?.enabled === true) {
-    lines.push(`OneBot 群归档（只收不发）：${onebot.running ? '运行中' : '未运行'}${onebot.selfId ? `（QQ ${onebot.selfId}）` : ''}；已归档 ${onebot.stats?.archived ?? 0}，跳过 ${onebot.stats?.skipped ?? 0}${onebot.lastError ? `；最近错误：${onebot.lastError}` : ''}`)
+    lines.push(`OneBot 群归档（默认只收不发；关键词唤醒 ${onebot.stats?.relayed ?? 0} / 失败 ${onebot.stats?.relayFailed ?? 0}）：${onebot.running ? '运行中' : '未运行'}${onebot.selfId ? `（QQ ${onebot.selfId}）` : ''}；已归档 ${onebot.stats?.archived ?? 0}，跳过 ${onebot.stats?.skipped ?? 0}${onebot.lastRelayError ? `；最近唤醒错误：${onebot.lastRelayError}` : ''}${onebot.lastError ? `；最近错误：${onebot.lastError}` : ''}`)
   }
   if (snapshot.lastError !== null) lines.push(`最近错误：${snapshot.lastError}`)
   if (snapshot.queueDepth > 0) lines.push(`排队中：${snapshot.queueDepth} 条`)

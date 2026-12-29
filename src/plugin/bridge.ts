@@ -350,6 +350,22 @@ export class QqBridge {
       || this.state.allowGroups.includes(value) || this.state.allow.includes(value)
   }
 
+  /**
+   * 关键词唤醒只允许在「已映射的官方群」且该群对官方机器人已授权时发生。
+   * 唤醒消息由接收端账号发出，无法知道原发送者的官方 openid，因此只按群授权判定。
+   */
+  isKeywordRelayGroup(groupId) {
+    if (this.client === null || this.client === undefined) return false
+    const value = String(groupId ?? '').trim()
+    if (value.length === 0) return false
+    const allowAllUsers = Array.isArray(this.config.allowFrom) && this.config.allowFrom.includes('*')
+    for (const [chatId, mapped] of Object.entries(this.llbotSettings?.groupMap ?? {})) {
+      if (String(mapped) !== value) continue
+      if (allowAllUsers || this.isGroupAllowed(chatId)) return true
+    }
+    return false
+  }
+
   isAllowed(userId, message = null) {
     if (this.config.allowFrom.includes('*')) return true
     if (this.config.allowFrom.includes(userId) || this.state.allow.includes(userId)) return true
@@ -2112,6 +2128,7 @@ export class QqBridge {
       mediaDirExplicit: this.config.pathConfig?.explicit?.mediaDir === true,
       chatHistoryDir: this.config.chatHistoryDir,
       dshHome: this.config.dshHome,
+      canRelayGroup: (groupId) => this.isKeywordRelayGroup(groupId),
     })
     this.llbot = service
     const started = await service.start(this.config.dshHome)
@@ -2151,8 +2168,9 @@ export class QqBridge {
       tokenConfigured: this.llbotTokenConfigured === true,
       selfId: this.llbotLastSelfId,
       settings: publicOneBotSettings(this.llbotSettings ?? this.config.onebot ?? this.config.llbot),
-      stats: { seen: 0, archived: 0, skipped: 0 },
+      stats: { seen: 0, archived: 0, skipped: 0, relayed: 0, relayFailed: 0 },
       lastError: this.lastError,
+      lastRelayError: null,
       lastEvent: null,
       lastContext: this.lastLlbotContext,
       dataDir: null,
@@ -2189,11 +2207,18 @@ export class QqBridge {
     }
     this.llbotSettings = next
     this.stopLlbot()
-    let warning = null
+    const warnings = []
+    if (next.keywordRelay?.enabled === true) {
+      if (!next.enabled) warnings.push('已开启关键词唤醒，但 OneBot 群归档未启用，无法接收消息')
+      if (!Array.isArray(next.keywordRelay.keywords) || next.keywordRelay.keywords.length === 0) warnings.push('已开启关键词唤醒，但没有填写关键词')
+      if (!(next.officialBotIds ?? []).some((id) => /^\d+$/u.test(String(id)))) warnings.push('已开启关键词唤醒，但 officialBotIds 中缺少官方机器人数字 QQ 号')
+      if (Object.keys(next.groupMap ?? {}).length === 0) warnings.push('已开启关键词唤醒，但没有群映射')
+    }
     if (next.enabled) {
       const started = await this.connectLlbot()
-      if (started.ok !== true) warning = started.error || 'OneBot 群归档启动失败'
+      if (started.ok !== true) warnings.push(started.error || 'OneBot 群归档启动失败')
     }
+    const warning = warnings.length > 0 ? warnings.join('；') : null
     return { ok: true, warning, settings: publicOneBotSettings(next) }
   }
 

@@ -141,10 +141,10 @@ const STRINGS = {
         chatIdPlaceholder: '（留空=用发送者）',
         pendingKindSuffix: '（{kind}）',
         pendingGroupPrefix: '群 ',
-        llbotTitle: 'OneBot 群归档（只收不发 · OneBot v11）',
-        llbotHint: 'OneBot 群归档只负责接收并归档群消息与媒体，从不发送消息，也不会自行触发 DSH。官方 QQ 机器人被 @ 时，按「群映射」读取对应 OneBot 群的最近归档，作为带只读标记的独立上下文注入后回复。先在 OneBot v11 侧配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；这里调整归档范围、忽略 ID、触发词、消息类型、群映射与上下文，保存即时生效。协议与部署见仓库 docs/onebot-group-archive.md。',
+        llbotTitle: 'OneBot 群归档与关键词唤醒（OneBot v11）',
+        llbotHint: 'OneBot 群归档默认只收不发：接收并归档群消息与媒体，不会自行触发 DSH；官方 QQ 机器人被 @ 时按「群映射」读取最近归档，作为带只读标记的独立上下文注入后回复。仅当显式开启「关键词唤醒」时，接收端会例外地用 OneBot 账号在群里代发一条固定格式的 @ 官方机器人唤醒消息；模型输出仍只通过官方 API 发送。先在 OneBot v11 侧配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；此处保存后即时生效。协议与部署见仓库 docs/onebot-group-archive.md。',
         llbotEnabled: '启用 OneBot 群归档（保存后生效）',
-        llbotApi: 'HTTP API 地址（仅登录检查）',
+        llbotApi: 'HTTP API 地址（登录检查 / 关键词唤醒发送）',
         llbotWs: 'WebSocket 地址（收消息）',
         llbotApiPlaceholder: 'http://127.0.0.1:3000',
         llbotWsPlaceholder: 'ws://127.0.0.1:3001',
@@ -160,6 +160,12 @@ const STRINGS = {
         llbotOfficialBotIdsPlaceholder: '官方机器人 QQ 号，例如 10001',
         llbotTriggerWords: '触发词（逗号分隔；剥离 @ 后只含触发词的消息会被跳过）',
         llbotTriggerWordsPlaceholder: '例如 机器人, bot（可留空）',
+        llbotKeywordRelayTitle: '关键词唤醒（接收端代发 @ 发射端）',
+        llbotKeywordRelayHint: '默认关闭。开启后，在已映射且官方群已授权的群里，普通成员消息只要包含任一关键词，接收端就会用 OneBot 账号在群里发一条固定的 @ 官方机器人唤醒消息。目标取 officialBotIds 中第一个数字 QQ 号；已 @ 官方机器人的消息不重复唤醒；同群有冷却。模型输出仍只通过官方 QQ 机器人 API 发送。',
+        llbotKeywordRelayEnabled: '启用关键词唤醒（允许接收端代发固定的 @ 唤醒消息）',
+        llbotKeywordRelayKeywords: '唤醒关键词（逗号或换行分隔；正文包含任意一个即命中，忽略大小写）',
+        llbotKeywordRelayKeywordsPlaceholder: '例如 奶蛙, 帮忙看看',
+        llbotKeywordRelayCooldown: '同群冷却秒数（0-3600，默认 30）',
         llbotIgnoreSelf: '默认不注入 OneBot 自身消息（仍归档并标记为 self）',
         llbotMsgTypes: '允许归档的消息类型（至少包含一种）',
         llbotGroupMap: '官方群 → OneBot 群映射（每行 openid=群号）',
@@ -168,12 +174,14 @@ const STRINGS = {
         llbotContextChars: '上下文字符上限',
         llbotHistoryLimit: '导出到工作区 chat-history/onebot 的最近条数（0=不导出）',
         llbotSave: '保存 OneBot 群归档设置',
-        llbotStatusTitle: 'OneBot 群归档状态（只收不发）',
+        llbotStatusTitle: 'OneBot 群归档状态',
         llbotRunning: '运行中',
         llbotStopped: '未运行',
         llbotTokenState: 'Token',
         llbotSelfId: '归档 QQ 账号',
         llbotStats: '已归档 / 跳过',
+        llbotRelayStats: '关键词唤醒 / 失败',
+        llbotRelayError: '最近唤醒错误',
         llbotLastEvent: '最近归档',
         llbotLastContext: '最近注入上下文',
         llbotContextSummary: '{groupId} 群 · {messages} 条 · {chars} 字',
@@ -328,10 +336,10 @@ const STRINGS = {
         chatIdPlaceholder: '(empty = the sender)',
         pendingKindSuffix: ' ({kind})',
         pendingGroupPrefix: 'group ',
-        llbotTitle: 'OneBot group archive (receive-only · OneBot v11)',
-        llbotHint: 'The OneBot group archive only receives and archives group messages and media. It never sends messages and never triggers DSH turns. When the official QQ bot is mentioned, it reads the recent archive for the mapped OneBot group and injects each archived message as a separate read-only context entry before replying. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token on the OneBot v11 side first. Archive scope, ignored ids, trigger words, message types, group map and context settings apply on save. See docs/onebot-group-archive.md.',
+        llbotTitle: 'OneBot group archive and keyword wake (OneBot v11)',
+        llbotHint: 'The OneBot group archive is receive-only by default: it archives group messages and media and never triggers DSH turns. When the official QQ bot is mentioned, it reads the mapped archive and injects each message as a separate read-only context entry before replying. Only when “Keyword wake” is explicitly enabled may the receiver post one fixed-format @official-bot wake message through its OneBot account; model output still goes only through the official API. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token on the OneBot v11 side first. Settings apply on save. See docs/onebot-group-archive.md.',
         llbotEnabled: 'Enable OneBot group archive (applies on save)',
-        llbotApi: 'HTTP API base (login check only)',
+        llbotApi: 'HTTP API base (login check / keyword wake send)',
         llbotWs: 'WebSocket URL (incoming events)',
         llbotApiPlaceholder: 'http://127.0.0.1:3000',
         llbotWsPlaceholder: 'ws://127.0.0.1:3001',
@@ -347,6 +355,12 @@ const STRINGS = {
         llbotOfficialBotIdsPlaceholder: 'official bot QQ id, e.g. 10001',
         llbotTriggerWords: 'Trigger words (comma separated; messages that only contain trigger words after stripping @ are skipped)',
         llbotTriggerWordsPlaceholder: 'e.g. bot, archive (optional)',
+        llbotKeywordRelayTitle: 'Keyword wake (receiver posts @ to the official bot)',
+        llbotKeywordRelayHint: 'Off by default. When enabled, a plain member message containing any keyword in a mapped group authorized for the official bot makes the receiver account post one fixed @official-bot wake message. The target is the first numeric QQ id in officialBotIds; messages already mentioning the official bot are not relayed twice; relays are rate-limited per group. Model output still goes only through the official QQ bot API.',
+        llbotKeywordRelayEnabled: 'Enable keyword wake (allow the receiver to post the fixed @ wake message)',
+        llbotKeywordRelayKeywords: 'Wake keywords (comma or newline separated; any match wakes, case-insensitive)',
+        llbotKeywordRelayKeywordsPlaceholder: 'e.g. wake me, please check',
+        llbotKeywordRelayCooldown: 'Per-group cooldown seconds (0-3600, default 30)',
         llbotIgnoreSelf: 'Do not inject OneBot self messages by default (still archived and marked self)',
         llbotMsgTypes: 'Message types to archive (at least one must be present)',
         llbotGroupMap: 'Official group → OneBot group map (one openid=group id per line)',
@@ -355,12 +369,14 @@ const STRINGS = {
         llbotContextChars: 'Context character limit',
         llbotHistoryLimit: 'Recent messages exported to workspace chat-history/onebot (0 = off)',
         llbotSave: 'Save OneBot archive settings',
-        llbotStatusTitle: 'OneBot group archive status (receive-only)',
+        llbotStatusTitle: 'OneBot group archive status',
         llbotRunning: 'running',
         llbotStopped: 'stopped',
         llbotTokenState: 'Token',
         llbotSelfId: 'Archive QQ account',
         llbotStats: 'archived / skipped',
+        llbotRelayStats: 'keyword wakes / failed',
+        llbotRelayError: 'Last wake error',
         llbotLastEvent: 'Last archived',
         llbotLastContext: 'Last injected context',
         llbotContextSummary: '{groupId} group · {messages} messages · {chars} chars',
@@ -523,6 +539,7 @@ const STRINGS = {
           ignoreUserIds: (s.ignoreUserIds ?? s.ignoreSenders ?? []).join(', '),
           officialBotIds: (s.officialBotIds ?? []).join(', '),
           triggerWords: (s.triggerWords ?? []).join(', '),
+          keywordRelayKeywords: (s.keywordRelay?.keywords ?? []).join(', '),
           groupMap: mapText,
         })
       }, [llbot?.settings, llbotForm])
@@ -653,6 +670,7 @@ const STRINGS = {
               }, { primary: true })))))
 
       const splitList = (value) => String(value ?? '').split(/[\s,，]+/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+      const splitKeywordList = (value) => String(value ?? '').split(/[,，;；\n]+/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0)
       const parseGroupMap = (value) => {
         const out = {}
         for (const line of String(value ?? '').split(/\n+/u)) {
@@ -662,7 +680,7 @@ const STRINGS = {
         return out
       }
       const lb = llbotForm
-      const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', officialBotIds: '', triggerWords: '', groupMap: '' }
+      const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', officialBotIds: '', triggerWords: '', keywordRelayKeywords: '', groupMap: '' }
       const applyLlbotSettings = (next) => {
         if (next === null || next === undefined) return
         setLlbBotForm(next)
@@ -672,11 +690,13 @@ const STRINGS = {
           ignoreUserIds: (next.ignoreUserIds ?? next.ignoreSenders ?? []).join(', '),
           officialBotIds: (next.officialBotIds ?? []).join(', '),
           triggerWords: (next.triggerWords ?? []).join(', '),
+          keywordRelayKeywords: (next.keywordRelay?.keywords ?? []).join(', '),
           groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
         })
       }
       const setLb = (patch) => setLlbBotForm((cur) => ({ ...(cur ?? {}), ...patch }))
       const setLbContext = (patch) => setLb({ context: { ...((lb ?? {}).context ?? {}), ...patch } })
+      const setLbRelay = (patch) => setLb({ keywordRelay: { ...((lb ?? {}).keywordRelay ?? {}), ...patch } })
       const lbInput = (value, onChange, placeholder, type) => h('input', {
         className: 'dshqq-input', type: type ?? 'text', value: value ?? '', placeholder: placeholder ?? '',
         onChange: (event) => onChange(event.target.value),
@@ -724,6 +744,11 @@ const STRINGS = {
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotIgnoreUsers')), lbInput(lbText.ignoreUserIds, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), ignoreUserIds: v })), t('llbotIgnoreUsersPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotOfficialBotIds')), lbInput(lbText.officialBotIds, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), officialBotIds: v })), t('llbotOfficialBotIdsPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotTriggerWords')), lbInput(lbText.triggerWords, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), triggerWords: v })), t('llbotTriggerWordsPlaceholder'))),
+            h('div', { className: 'dshqq-section-sub' }, t('llbotKeywordRelayTitle')),
+            h('p', { className: 'dshqq-hint' }, t('llbotKeywordRelayHint')),
+            lbCheck(t('llbotKeywordRelayEnabled'), lb.keywordRelay?.enabled === true, (v) => setLbRelay({ enabled: v })),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotKeywordRelayKeywords')), lbInput(lbText.keywordRelayKeywords, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), keywordRelayKeywords: v })), t('llbotKeywordRelayKeywordsPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotKeywordRelayCooldown')), lbInput(lb.keywordRelay?.cooldownSeconds, (v) => setLbRelay({ cooldownSeconds: Number(v) || 0 }), '30', 'number')),
             lbCheck(t('llbotIgnoreSelf'), lb.ignoreSelf !== false, (v) => setLb({ ignoreSelf: v })),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotMsgTypes')), h('div', { className: 'dshqq-checks' },
               LLBOT_MESSAGE_TYPES.map((type) => lbCheck(type,
@@ -747,6 +772,12 @@ const STRINGS = {
                   ignoreSenders: splitList(lbText.ignoreUserIds),
                   officialBotIds: splitList(lbText.officialBotIds),
                   triggerWords: splitList(lbText.triggerWords),
+                  keywordRelay: {
+                    ...(lb.keywordRelay ?? {}),
+                    enabled: lb.keywordRelay?.enabled === true,
+                    keywords: splitKeywordList(lbText.keywordRelayKeywords),
+                    cooldownSeconds: Math.max(0, Number(lb.keywordRelay?.cooldownSeconds ?? 30) || 0),
+                  },
                   messageTypes: lb.messageTypes ?? [],
                   groupMap: parseGroupMap(lbText.groupMap),
                 }
@@ -764,6 +795,8 @@ const STRINGS = {
             row(t('llbotSelfId'), llbot?.selfId ?? '—'),
             row(t('llbotTokenState'), llbot?.tokenConfigured === true ? t('configured') : t('notConfigured')),
             row(t('llbotStats'), `${llbot?.stats?.archived ?? 0} / ${llbot?.stats?.skipped ?? 0}`),
+            row(t('llbotRelayStats'), `${llbot?.stats?.relayed ?? 0} / ${llbot?.stats?.relayFailed ?? 0}`),
+            llbot?.lastRelayError ? row(t('llbotRelayError'), llbot.lastRelayError) : null,
             llbot?.lastEvent ? row(t('llbotLastEvent'), `${llbot.lastEvent.groupId}:${llbot.lastEvent.messageId} ${llbot.lastEvent.preview ?? ''}`) : null,
             llbot?.lastContext ? row(t('llbotLastContext'), fill(t('llbotContextSummary'), { groupId: llbot.lastContext.groupId, messages: llbot.lastContext.messages, chars: llbot.lastContext.chars })) : null,
             llbot?.lastError ? row(t('lastError'), llbot.lastError) : null,

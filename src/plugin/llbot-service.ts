@@ -30,6 +30,8 @@ export const DEFAULT_ONEBOT_SETTINGS = {
   ignoreSenders: [],
   /** Drop trigger messages that consist only of these words (after removing @bot mentions). */
   triggerWords: [],
+  /** Optional receiver-side keyword wake: send a bounded @ official-bot message via the receiver account. */
+  keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 30 },
   /** Ignore the OneBot account's own messages / message_sent events (default true). */
   ignoreSelf: true,
   messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
@@ -46,6 +48,13 @@ export const DEFAULT_LLBOT_SETTINGS = DEFAULT_ONEBOT_SETTINGS
 function asStringArray(value) {
   if (Array.isArray(value)) return value.map((entry) => String(entry ?? '').trim()).filter((entry) => entry.length > 0)
   if (typeof value === 'string') return value.split(/[\s,，;；]+/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+  return []
+}
+
+/** Keywords may contain spaces; only split on explicit list separators. */
+function asKeywordList(value) {
+  if (Array.isArray(value)) return value.map((entry) => String(entry ?? '').trim()).filter((entry) => entry.length > 0)
+  if (typeof value === 'string') return value.split(/[,，;；\n]+/u).map((entry) => entry.trim()).filter((entry) => entry.length > 0)
   return []
 }
 
@@ -83,7 +92,7 @@ export function normalizeGroupMap(value) {
 }
 
 /**
- * Normalize OneBot group archive (receive-only) settings from plugin Config or UI input.
+ * Normalize OneBot group archive (receive-only by default) settings from plugin Config or UI input.
  * Never accepts an inline token: the token lives in the DSH credentials store under `accessTokenRef`.
  */
 export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS) {
@@ -91,6 +100,8 @@ export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS)
   const base = fallback !== null && typeof fallback === 'object' ? fallback : DEFAULT_ONEBOT_SETTINGS
   const bCtx = base.context && typeof base.context === 'object' ? base.context : DEFAULT_ONEBOT_SETTINGS.context
   const ctx = src.context !== null && typeof src.context === 'object' ? src.context : {}
+  const bRelay = base.keywordRelay && typeof base.keywordRelay === 'object' ? base.keywordRelay : DEFAULT_ONEBOT_SETTINGS.keywordRelay
+  const relay = src.keywordRelay !== null && typeof src.keywordRelay === 'object' ? src.keywordRelay : {}
   const positive = (value, fb, max) => {
     const n = Number(value)
     if (!Number.isFinite(n) || n <= 0) return fb
@@ -121,6 +132,9 @@ export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS)
   const triggerWords = uniqueStrings(
     asStringArray(src.triggerWords !== undefined ? src.triggerWords : base.triggerWords)
   )
+  const relayKeywords = uniqueStrings(
+    asKeywordList(relay.keywords !== undefined ? relay.keywords : bRelay.keywords)
+  )
   return {
     enabled: bool(src.enabled, base.enabled),
     apiBase: text(src.apiBase, base.apiBase || DEFAULT_ONEBOT_SETTINGS.apiBase),
@@ -133,6 +147,11 @@ export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS)
     officialBotIds: uniqueStrings(asStringArray(src.officialBotIds !== undefined ? src.officialBotIds : base.officialBotIds)),
     ignoreSenders: [...ignoreUserIds],
     triggerWords,
+    keywordRelay: {
+      enabled: bool(relay.enabled, bRelay.enabled),
+      keywords: relayKeywords,
+      cooldownSeconds: nonNegative(relay.cooldownSeconds !== undefined ? relay.cooldownSeconds : bRelay.cooldownSeconds, 30, 3600),
+    },
     ignoreSelf: bool(src.ignoreSelf, base.ignoreSelf),
     messageTypes: types,
     groupMap: normalizeGroupMap(src.groupMap !== undefined ? src.groupMap : base.groupMap),
@@ -197,7 +216,7 @@ export function sanitizeArchiveMessage(message, settings, extraIgnoreIds = []) {
 }
 
 /**
- * Archive filter (receive-only): groups empty = archive nothing; ['*'] = all groups;
+ * Archive filter (receive-only by default; the opt-in keyword relay sends separately): groups empty = archive nothing; ['*'] = all groups;
  * users empty or ['*'] = all users; ignored senders / self messages / pure @ mentions / trigger-only noise are dropped;
  * a message must contain at least one selected message type.
  */
@@ -316,8 +335,9 @@ export function composeOfficialPrompt(contextText, message, workspaceDir = '', s
 }
 
 /**
- * Receive-only OneBot group archive service inside the DSH plugin.
- * It never sends and never starts DSH turns; official QQ bot turns look up group context here by group mapping.
+ * OneBot group archive service inside the DSH plugin.
+ * It normally only receives; the optional keyword relay is the sole exception and sends one bounded @ wake-up message
+ * from the receiver account. It never starts DSH turns; official QQ bot turns look up group context here by mapping.
  */
 export class OneBotArchiveService {
   settings
@@ -331,6 +351,9 @@ export class OneBotArchiveService {
   lastEvent
   lastSkipReason
   stats
+  lastRelayError
+  canRelayGroup
+  relayLastAt
 
   constructor(options) {
     this.settings = normalizeOneBotSettings(options.settings, options.settings)
@@ -343,7 +366,10 @@ export class OneBotArchiveService {
     this.lastError = null
     this.lastEvent = null
     this.lastSkipReason = null
-    this.stats = { seen: 0, archived: 0, skipped: 0 }
+    this.stats = { seen: 0, archived: 0, skipped: 0, relayed: 0, relayFailed: 0 }
+    this.lastRelayError = null
+    this.canRelayGroup = typeof options.canRelayGroup === 'function' ? options.canRelayGroup : null
+    this.relayLastAt = new Map()
     this.archiveDir = typeof options.archiveDir === 'string' ? options.archiveDir.trim() : ''
     this.legacyArchiveDir = typeof options.legacyArchiveDir === 'string' ? options.legacyArchiveDir.trim() : ''
     this.mediaDir = typeof options.mediaDir === 'string' ? options.mediaDir.trim() : ''
@@ -457,6 +483,10 @@ export class OneBotArchiveService {
         senderName: message.senderName || '', types: detectMessageTypes(message),
         preview: String(message.text || '').replace(/\s+/g, ' ').slice(0, 60),
       }
+      // Fire-and-forget: the message is already archived; a relay failure must never break ingestion.
+      this.maybeRelayKeyword(message).catch((error) => {
+        this.report('处理 OneBot 关键词唤醒失败', error)
+      })
     })
     this.adapter.start((error) => {
       this.lastError = error instanceof Error ? error.message : String(error)
@@ -782,13 +812,81 @@ export class OneBotArchiveService {
       settings: publicOneBotSettings(this.settings),
       stats: { ...this.stats },
       lastError: this.lastError,
+      lastRelayError: this.lastRelayError,
       lastEvent: this.lastEvent,
       groups: this.groupList(),
     }
   }
 
+  /**
+   * Optionally wake the official bot with one receiver-sent @ message when a mapped, authorized group gets a keyword.
+   * Bounded by keyword allowlist, per-group cooldown, sender/origin filters and fixed message construction.
+   * @param message - Newly archived member message.
+   * @returns Relay outcome summary (also persisted in stats and lastRelayError).
+   */
+  async maybeRelayKeyword(message) {
+    const relay = this.settings.keywordRelay
+    if (!relay || relay.enabled !== true) return { relayed: false, reason: 'disabled' }
+    const keywords = Array.isArray(relay.keywords) ? relay.keywords.filter((keyword) => keyword.length > 0) : []
+    if (keywords.length === 0) return { relayed: false, reason: 'no-keywords' }
+    if (message?.origin !== 'member') return { relayed: false, reason: 'origin' }
+    const groupId = String(message?.groupId ?? '')
+    if (!/^\d+$/u.test(groupId)) return { relayed: false, reason: 'group' }
+    const mappedGroups = Object.values(this.settings.groupMap ?? {}).map(String)
+    if (!mappedGroups.includes(groupId)) return { relayed: false, reason: 'unmapped' }
+    const targetId = (this.settings.officialBotIds ?? []).map(String).find((id) => /^\d+$/u.test(id))
+    const segments = Array.isArray(message.segments) ? message.segments : []
+    const alreadyMentioned = targetId !== undefined && segments.some((segment) => {
+      if (segment === null || typeof segment !== 'object') return false
+      if (segment.type !== 'mention' && segment.type !== 'at') return false
+      return String(segment.userId ?? segment.qq ?? segment.targetId ?? '') === targetId
+    })
+    if (alreadyMentioned) return { relayed: false, reason: 'already-mentioned' }
+    if (typeof this.canRelayGroup === 'function' && this.canRelayGroup(groupId) !== true) {
+      return { relayed: false, reason: 'group-not-allowed' }
+    }
+    const text = String(message.text ?? '')
+    const lower = text.toLowerCase()
+    if (!keywords.some((keyword) => lower.includes(keyword.toLowerCase()))) return { relayed: false, reason: 'no-keyword' }
+    const now = Date.now()
+    const cooldownMs = Math.max(0, Number(relay.cooldownSeconds ?? 30) || 0) * 1000
+    const lastAt = Number(this.relayLastAt.get(groupId) ?? 0)
+    if (cooldownMs > 0 && now - lastAt < cooldownMs) return { relayed: false, reason: 'cooldown' }
+    // Reserve the cooldown before awaiting I/O so concurrent messages cannot double-send.
+    this.relayLastAt.set(groupId, now)
+    const fail = (error) => {
+      this.stats.relayFailed += 1
+      const detail = error instanceof Error ? error.message : String(error)
+      this.lastRelayError = `关键词唤醒消息发送失败：${detail}`
+      if (error instanceof Error) this.report('发送 OneBot 关键词唤醒消息失败', error)
+      return { relayed: false, reason: 'send-failed', error: detail }
+    }
+    if (targetId === undefined) return fail('未在 officialBotIds 中配置数字 QQ 号的官方机器人账号')
+    const client = this.adapter?.client
+    if (!client || typeof client.call !== 'function') return fail('OneBot 客户端尚未就绪')
+    const sender = String(message.senderName ?? '').replace(/\s+/gu, ' ').trim() || '群成员'
+    const flat = text.replace(/\s+/gu, ' ').trim()
+    const preview = flat.length > 200 ? `${flat.slice(0, 200)}…` : flat
+    const wakeText = `请回复关键词消息（${sender}）：${preview}`
+    try {
+      const sent = await client.call('send_group_msg', {
+        group_id: Number(groupId),
+        message: [
+          { type: 'at', data: { qq: targetId } },
+          { type: 'text', data: { text: ` ${wakeText}` } },
+        ],
+      })
+      this.stats.relayed += 1
+      this.lastRelayError = null
+      return { relayed: true, messageId: sent?.message_id ?? null }
+    } catch (error) {
+      return fail(error)
+    }
+  }
+
   stop() {
     this.running = false
+    this.relayLastAt?.clear()
     try { this.adapter?.close() } catch { /* ignore */ }
     this.adapter = null
     try { this.passiveArchive?.close() } catch { /* ignore */ }
