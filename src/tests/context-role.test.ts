@@ -87,15 +87,24 @@ test('runTurnOnce injects each archive entry separately with a non-user source a
   await bridge.runTurnOnce(message, 'session-a', { key: 'group:openid-a', dir: '/tmp/chat-a', sharedDir: '/tmp/shared-a', tierName: 'guest', tier: {}, preset: null })
   const injects = seen.filter((item) => item.type === 'inject')
   const followups = seen.filter((item) => item.type === 'followup')
-  assert.equal(injects.length, 2)
-  assert.deepEqual(injects.map((item) => item.m.source.kind), ['qq-group-archive', 'qq-group-archive'])
-  assert.ok(injects[0].m.content[0].text.includes('背景一'))
-  assert.ok(injects[1].m.content[0].text.includes('背景二'))
+  const staticInjects = injects.filter((item) => item.m.source.kind === 'qq-bridge-context')
+  const archiveInjects = injects.filter((item) => item.m.source.kind === 'qq-group-archive')
+  assert.equal(staticInjects.length, 1)
+  assert.equal(archiveInjects.length, 2)
+  assert.deepEqual(injects.map((item) => item.m.source.kind), ['qq-bridge-context', 'qq-group-archive', 'qq-group-archive'])
+  assert.ok(staticInjects[0].m.content[0].text.includes('/tmp/chat-a'))
+  assert.ok(staticInjects[0].m.content[0].text.includes('【出站能力】'))
+  assert.equal(staticInjects[0].m.content[0].text.includes('背景一'), false)
+  assert.ok(archiveInjects[0].m.content[0].text.includes('背景一'))
+  assert.ok(archiveInjects[1].m.content[0].text.includes('背景二'))
   assert.equal(injects[0].m.source.kind === 'user', false)
   assert.equal(followups.length, 1)
   assert.equal(followups[0].m.source.kind, 'user')
   const followText = builtPrompt
   assert.ok(followText.includes('当前请求'))
+  assert.ok(followText.includes('【本轮工作范围路由】'))
+  assert.equal(followText.includes('【当前工作区（唯一可操作目录）】'), false)
+  assert.equal(followText.includes('【出站能力】'), false)
   assert.equal(followText.includes('ARCHIVE-SECRET'), false)
   assert.equal(followText.includes('背景一'), false)
   assert.equal(followups[0].m.content[0].text, 'request')
@@ -140,20 +149,22 @@ test('archive context injection is incremental per session and re-anchors after 
   const chat = { key: 'group:openid-a', dir: path.join(dir, 'chat'), sharedDir: null, tierName: 'guest', tier: {}, preset: null }
 
   await bridge.runTurnOnce(message, 'session-a', chat)
-  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2'])
+  const archiveIds = () => injects.filter((m) => m.source.kind === 'qq-group-archive').map((m) => m.source.messageId)
+  assert.deepEqual(archiveIds(), ['a1', 'b2'])
+  assert.equal(injects.filter((m) => m.source.kind === 'qq-bridge-context').length, 1)
   const saved = JSON.parse(readFileSync(config.stateFile, 'utf8'))
   assert.equal(saved.archive['session-a'].cursor, 'b2')
 
   await bridge.runTurnOnce(message, 'session-a', chat)
-  assert.equal(injects.length, 2)
+  assert.equal(archiveIds().length, 2)
 
   current = [entry('a1'), entry('b2'), entry('c3')]
   await bridge.runTurnOnce(message, 'session-a', chat)
-  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2', 'c3'])
+  assert.deepEqual(archiveIds(), ['a1', 'b2', 'c3'])
 
   for (const fn of listeners.get('session/event') ?? []) fn({ id: 'session-a' }, { type: 'compaction/summary' })
   await bridge.runTurnOnce(message, 'session-a', chat)
-  assert.deepEqual(injects.map((m) => m.source.messageId), ['a1', 'b2', 'c3', 'a1', 'b2', 'c3'])
+  assert.deepEqual(archiveIds(), ['a1', 'b2', 'c3', 'a1', 'b2', 'c3'])
   assert.equal(JSON.parse(readFileSync(config.stateFile, 'utf8')).archive['session-a'].cursor, 'c3')
 
   // A fresh bridge instance loads the persisted cursor and injects only the next message.
@@ -166,7 +177,8 @@ test('archive context injection is incremental per session and re-anchors after 
   bridge2.waitForTurnEnd = bridge.waitForTurnEnd
   await bridge2.runTurnOnce(message, 'session-a', chat)
   assert.equal(injects.at(-1).source.messageId, 'd4')
-  assert.equal(injects.length, 7)
+  assert.equal(archiveIds().length, 7)
+  assert.equal(injects.filter((m) => m.source.kind === 'qq-bridge-context').length, 1)
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -191,10 +203,49 @@ test('the current official request echoed into the group archive is not injected
   bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
   const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '你现在能干什么', timestamp: 1700000005000 }
   await bridge.runTurnOnce(message, 'session-echo', { key: 'group:openid-a', dir: '/tmp/chat-echo', sharedDir: null, tierName: 'guest', tier: {}, preset: null })
-  assert.deepEqual(seen.map((item) => item.source.messageId), ['older'])
+  assert.deepEqual(seen.filter((item) => item.source.kind === 'qq-group-archive').map((item) => item.source.messageId), ['older'])
+  assert.equal(seen.filter((item) => item.source.kind === 'qq-bridge-context').length, 1)
   // Only the newest matching echo is removed; older identical messages stay available.
   const duplicate = { ...entries[1], messageId: 'echo2', timestamp: 1700000004000, text: '[2026-01-01 00:00] Bob (#8): 你现在能干什么' }
   assert.deepEqual(bridge.excludeTriggeringArchiveEntry([duplicate, ...entries], { text: '你现在能干什么', timestamp: 1700000005000 }).map((e) => e.messageId), ['echo2', 'older'])
+})
+
+test('new sessions receive static QQ rules once; later turns send only route and current request', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-seed-'))
+  const config = {
+    dshHome: dir, stateFile: path.join(dir, 'state.json'),
+    onebot: { enabled: false, groups: [] }, replyTimeoutMs: 100,
+    stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 },
+  }
+  const bridge = new QqBridge({ on: () => () => {}, get: () => undefined }, config, () => {})
+  const injected = []
+  const prompts = []
+  const agent = { inject: (m) => injected.push(m), followup: () => {} }
+  bridge.ensureAgent = async () => ({ agent })
+  bridge.buildContent = async (_message, prompt) => {
+    prompts.push(prompt)
+    return { blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } }
+  }
+  bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
+  const chat = { key: 'group:openid-a', dir: path.join(dir, 'chat'), sharedDir: path.join(dir, 'shared'), tierName: 'guest', tier: {}, preset: null }
+  const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '你好' }
+  await bridge.runTurnOnce(message, 'session-a', chat)
+  await bridge.runTurnOnce({ ...message, text: '第二句' }, 'session-a', chat)
+  await bridge.runTurnOnce({ ...message, text: '另一个会话' }, 'session-b', chat)
+  const staticInjects = injected.filter((item) => item.source.kind === 'qq-bridge-context')
+  assert.equal(staticInjects.length, 2)
+  assert.ok(staticInjects[0].content[0].text.includes('【当前工作区（唯一可操作目录）】'))
+  assert.ok(staticInjects[0].content[0].text.includes('【出站能力】'))
+  assert.equal(staticInjects[0].content[0].text.includes('你好'), false)
+  assert.ok(prompts[0].includes('【本轮工作范围路由】'))
+  assert.ok(prompts[0].includes('【当前请求 · 仅按此条用户消息执行】'))
+  assert.ok(prompts[0].includes('你好'))
+  assert.equal(prompts[0].includes('【当前工作区（唯一可操作目录）】'), false)
+  assert.equal(prompts[0].includes('【出站能力】'), false)
+  assert.ok(prompts[1].includes('第二句'))
+  assert.ok(prompts[2].includes('另一个会话'))
+  assert.equal(JSON.parse(readFileSync(config.stateFile, 'utf8')).contextSeeded['session-a'], true)
+  rmSync(dir, { recursive: true, force: true })
 })
 
 test('attachSessionToWorkspace adds the shared workspace to the workspace default environment', async () => {

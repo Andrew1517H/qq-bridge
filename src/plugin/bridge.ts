@@ -48,7 +48,9 @@ import {
   OneBotArchiveService,
   normalizeOneBotSettings,
   publicOneBotSettings,
+  composeOfficialContext,
   composeOfficialPrompt,
+  composeOfficialTurnPrompt,
 } from './llbot-service.js'
 import {
   createTurnStreamState,
@@ -228,7 +230,7 @@ export class QqBridge {
      * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
      */
     this.streaming = new Map()
-    this.state = { allow: [], allowGroups: [], pending: {}, chats: {}, generations: {}, turnCounts: {}, archive: {}, seenGroups: {} }
+    this.state = { allow: [], allowGroups: [], pending: {}, chats: {}, generations: {}, turnCounts: {}, archive: {}, seenGroups: {}, contextSeeded: {} }
     this.statePath = typeof config.stateFile === 'string' && config.stateFile.trim().length > 0
       ? config.stateFile.trim()
       : join(dataRoot, 'state.json')
@@ -281,6 +283,7 @@ export class QqBridge {
         turnCounts: parsed?.turnCounts !== null && typeof parsed?.turnCounts === 'object' ? parsed.turnCounts : {},
         archive: parsed?.archive !== null && typeof parsed?.archive === 'object' ? parsed.archive : {},
         seenGroups: parsed?.seenGroups !== null && typeof parsed?.seenGroups === 'object' ? parsed.seenGroups : {},
+        contextSeeded: parsed?.contextSeeded !== null && typeof parsed?.contextSeeded === 'object' ? parsed.contextSeeded : {},
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
@@ -307,6 +310,18 @@ export class QqBridge {
   /** 把当前状态原子写回磁盘。 */
   async save() {
     await writeAtomic(this.statePath, `${JSON.stringify(this.state, null, 2)}\n`)
+  }
+
+  /** Mark a session's static QQ-bridge context as delivered (or legacy-covered). */
+  async markContextSeeded(sessionId) {
+    const seeded = this.state.contextSeeded !== null && typeof this.state.contextSeeded === 'object'
+      ? this.state.contextSeeded
+      : (this.state.contextSeeded = {})
+    if (seeded[sessionId] === true) return
+    seeded[sessionId] = true
+    const keys = Object.keys(seeded)
+    if (keys.length > 500) for (const key of keys.slice(0, keys.length - 500)) delete seeded[key]
+    await this.save()
   }
 
   /** 过期清理：配对码超时即失效。 */
@@ -1555,8 +1570,19 @@ export class QqBridge {
           }
         }
       }
-      // 当前用户消息只包含工作区边界与这条请求，绝不混入群聊归档正文。
-      const text = composeOfficialPrompt('', message, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
+      // Static workspace/format/attachment/outbound rules are injected once when a conversation starts;
+      // each subsequent user message carries only the current route and the request itself.
+      const chatKey = tenant?.key ?? `${message.kind}:${message.chatId}`
+      const alreadySeeded = this.state.contextSeeded?.[sessionId] === true
+      const legacySeeded = this.state.chats?.[chatKey]?.sessionId === sessionId
+      const canInjectStatic = typeof agent.inject === 'function'
+      const shouldInjectStatic = !alreadySeeded && !legacySeeded && canInjectStatic
+      const staticPrompt = shouldInjectStatic ? composeOfficialContext(tenant?.dir ?? '', sharedDir ?? '') : ''
+      // Fallback only when the host has no inject API: keep the old full prompt every turn.
+      const staticFallback = !alreadySeeded && !legacySeeded && !canInjectStatic
+      const text = staticFallback
+        ? composeOfficialPrompt('', message, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
+        : composeOfficialTurnPrompt(message, { workScope: route.scope, workScopeReason: route.reason })
       const { blocks: content, stats } = await this.buildContent(message, text, { workspaceDir: tenant?.dir ?? '', chatKey: tenant?.key ?? '' })
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
@@ -1565,6 +1591,21 @@ export class QqBridge {
       const settled = this.waitForTurnEnd(sessionId, this.config.replyTimeoutMs)
       // 归档消息逐条作为独立的下一步上下文注入（source.kind 不是 user），
       // 当前请求才是唯一 source.kind === 'user' 的用户消息；注入先于 followup 以便 claim 顺序稳定。
+      if (shouldInjectStatic) {
+        try {
+          agent.inject({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: staticPrompt }],
+            source: { kind: 'qq-bridge-context' },
+          })
+          await this.markContextSeeded(sessionId)
+        } catch (error) {
+          this.report(`注入 QQ 会话初始说明失败（${sessionId}）`, error)
+        }
+      } else if (!alreadySeeded && legacySeeded) {
+        await this.markContextSeeded(sessionId)
+      }
       await this.injectArchiveEntries(agent, sessionId, archiveEntries, archiveGroupId)
       agent.followup({
         id: randomUUID(),
