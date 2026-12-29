@@ -227,6 +227,8 @@ export class QqBridge {
     this.latestReply = new Map()
     /** Per-chat active turn used for the receiver @ lease renewal: key -> { message, timer, intervalMs, inFlight }. */
     this.replyLeaseRenewals = new Map()
+    /** Operator-queued manual replay waiting for a fresh passive msg_id via the fixed @ lease marker. */
+    this.manualReplies = new Map()
     /**
      * 正在跑的回合的「实时分段发送」状态：sessionId → { turnStart, messages, sentLen,
      * firstSent, lastSentAt, sending, message }。回合一结束（正常 flush / 超时 / 抛错）就删掉，
@@ -448,8 +450,12 @@ export class QqBridge {
     // 把这个早退放在附件处理之前，会让「发一张不带文字的饭图」静默消失（r25 的真实故障；
     // 现象是 messagesSeen 涨而 messagesSent 不涨、会话里一条用户回合都没有）。
     const attachments = Array.isArray(message.attachments) ? message.attachments : []
+    const quote = message?.quote !== null && typeof message?.quote === 'object' ? message.quote : null
+    const quoteDelivers = (quote !== null && String(quote.text ?? '').trim().length > 0)
+      || (quote !== null && Array.isArray(quote.attachments) && quote.attachments.length > 0)
     const deliversSomething = message.text.trim().length > 0
       || (this.config.attachments === true && attachments.length > 0)
+      || quoteDelivers
     if (!deliversSomething) return { outcome: 'empty' }
     if (!this.isAllowed(message.userId, message)) {
       if (!this.config.pairing) return { outcome: 'denied' }
@@ -461,9 +467,31 @@ export class QqBridge {
     // 接收端账号为官方回合补发的 @ 续租：不是用户请求，不进命令/队列/模型，只刷新当前回合的被动回复目标。
     if (message.kind === 'group' && String(message.text ?? '').trim() === REPLY_LEASE_RENEWAL_TEXT) {
       const lease = this.replyLeaseRenewals.get(`${message.kind}:${message.chatId}`)
-      if (lease === undefined) return { outcome: 'lease-renewal-ignored' }
-      lease.message.messageId = message.messageId
-      return { outcome: 'lease-renewal' }
+      if (lease !== undefined) {
+        lease.message.messageId = message.messageId
+        return { outcome: 'lease-renewal' }
+      }
+      const replay = this.manualReplies?.get(message.chatId)
+      if (replay !== undefined) {
+        this.manualReplies.delete(message.chatId)
+        if (replay.timer) clearTimeout(replay.timer)
+        try {
+          const textResult = replay.text.length > 0 ? await this.deliver(message, replay.text) : { ok: true, sent: 0 }
+          const mediaResult = replay.mediaPaths.length > 0
+            ? await this.deliverMedia(message, replay.workspaceDir, replay.mediaPaths)
+            : null
+          replay.resolve({
+            ok: textResult?.ok !== false && (mediaResult === null || mediaResult.failed === 0),
+            mode: 'lease-renewal',
+            textSent: Number(textResult?.sent ?? 0),
+            media: mediaResult,
+          })
+        } catch (error) {
+          replay.resolve({ ok: false, mode: 'lease-renewal', error: error instanceof Error ? error.message : String(error) })
+        }
+        return { outcome: 'manual-replay' }
+      }
+      return { outcome: 'lease-renewal-ignored' }
     }
     // QQ 侧命令（见 `qq-commands.js`）：白名单内的命令在这里就地处理，**不进队列、不进模型**。
     // 放在入队之前是刻意的——`/stop` 只有在"这一轮还在跑"时才有意义，若排进同聊天的队列，
@@ -714,6 +742,88 @@ export class QqBridge {
         : `（还有 ${result.failed} 张没发出去。）`)
     }
     return result
+  }
+
+  /**
+   * Operator-authenticated recovery: re-send a stored reply to a mapped, authorized official group.
+   * Tries a proactive official-API message first; if the platform rejects it, posts the fixed receiver
+   * @ lease marker and lets the marker event deliver through its fresh passive msg_id.
+   * @param input - `{ chatId, text, mediaPaths? }` (media paths stay inside the chat/shared workspace).
+   */
+  async sendManualReply(input = {}) {
+    const chatId = String(input?.chatId ?? '').trim()
+    const text = String(input?.text ?? '').trim()
+    const mediaPaths = Array.isArray(input?.mediaPaths)
+      ? input.mediaPaths.map((path) => String(path ?? '').trim()).filter((path) => path.length > 0).slice(0, 5)
+      : []
+    if (chatId.length === 0) return { ok: false, status: 400, error: '缺少官方群 openid' }
+    if (text.length === 0 && mediaPaths.length === 0) return { ok: false, status: 400, error: '没有要补发的内容' }
+    if (text.length > 20_000) return { ok: false, status: 413, error: '补发文本过长' }
+    if (!this.isKeywordRelayGroup(chatId)) return { ok: false, status: 403, error: '只能向已映射且已授权的官方群补发' }
+    if (this.isOfficialBotConnected() !== true) return { ok: false, status: 503, error: '官方机器人尚未连接' }
+    const message = { kind: 'group', chatId, userId: 'operator', messageId: undefined, text: '', attachments: [] }
+    const chat = this.chatContext(message)
+    await this.ensureWorkspaceDir(chat.dir, chat.key)
+
+    // 首选主动消息：无需等待新的入站事件，也不占被动回复窗口。
+    let activeResult = null
+    if (this.client !== null) {
+      if (text.length > 0) {
+        try {
+          const sent = await this.client.send({ kind: 'group', chatId, text, replyTo: undefined })
+          if (sent?.ok === true && Number(sent?.sent ?? 0) > 0) {
+            activeResult = { textSent: Number(sent.sent) }
+          } else if (Number(sent?.sent ?? 0) > 0) {
+            return {
+              ok: false,
+              status: 502,
+              mode: 'proactive',
+              textSent: Number(sent.sent),
+              error: String(sent?.error ?? '部分文本已发出'),
+            }
+          }
+        } catch { /* fall through to the passive marker path */ }
+      } else {
+        activeResult = { textSent: 0 }
+      }
+      if (activeResult !== null) {
+        let media = null
+        if (mediaPaths.length > 0) media = await this.deliverMedia(message, chat.dir, mediaPaths)
+        return { ok: media === null || media.failed === 0, mode: 'proactive', textSent: activeResult.textSent, media }
+      }
+    }
+
+    // 平台拒绝主动消息时，借接收端的固定 @ 续租标记换一个新 msg_id 走被动回复。
+    if (!this.llbot || typeof this.llbot.sendReplyLeaseRenewal !== 'function') {
+      return { ok: false, status: 503, error: '接收端 OneBot 服务不可用' }
+    }
+    if (typeof this.llbot.canSendReplyLeaseRenewal === 'function' && this.llbot.canSendReplyLeaseRenewal(chatId) !== true) {
+      return { ok: false, status: 409, error: '该群无法使用接收端续租补发' }
+    }
+    if (this.manualReplies.has(chatId)) return { ok: false, status: 409, error: '该群已有一笔补发在等待续租' }
+    return await new Promise((resolve) => {
+      const entry = { text, mediaPaths, workspaceDir: chat.dir, resolve, timer: null }
+      entry.timer = setTimeout(() => {
+        if (this.manualReplies.get(chatId) === entry) this.manualReplies.delete(chatId)
+        resolve({ ok: false, status: 504, mode: 'lease-renewal', error: '等待官方机器人续租事件超时' })
+      }, 30_000)
+      entry.timer.unref?.()
+      this.manualReplies.set(chatId, entry)
+      Promise.resolve(this.llbot.sendReplyLeaseRenewal(chatId)).then((sent) => {
+        if (sent?.ok === true) return
+        if (this.manualReplies.get(chatId) === entry) {
+          this.manualReplies.delete(chatId)
+          if (entry.timer) clearTimeout(entry.timer)
+          resolve({ ok: false, status: 502, mode: 'lease-renewal', error: String(sent?.error ?? '接收端续租消息发送失败') })
+        }
+      }).catch((error) => {
+        if (this.manualReplies.get(chatId) === entry) {
+          this.manualReplies.delete(chatId)
+          if (entry.timer) clearTimeout(entry.timer)
+          resolve({ ok: false, status: 502, mode: 'lease-renewal', error: error instanceof Error ? error.message : String(error) })
+        }
+      })
+    })
   }
 
   /**

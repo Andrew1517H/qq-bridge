@@ -674,6 +674,10 @@ export async function apply(ctx, rawConfig) {
           const result = await bridge.setOneBotSettings(payload.settings ?? {}, typeof payload.accessToken === 'string' ? payload.accessToken : '')
           return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)
         }
+        case 'sendManualReply': {
+          const result = await bridge.sendManualReply(payload)
+          return result.ok === true ? json({ result }) : json({ error: result.error, result }, result.status ?? 409)
+        }
         case 'simulate': {
           const record = await bridge.simulate(payload)
           return json({ record, status: bridge.snapshot() })

@@ -71,6 +71,76 @@ export const RECONNECT_BACKOFF_MS = [2000, 5000, 10_000, 30_000, 60_000]
 
 const USER_AGENT = 'dsh-qq-bridge/0.1'
 
+/** Bound for quoted-message text copied into a prompt. */
+const QUOTE_TEXT_LIMIT = 4000
+
+function parseMessageSceneExt(ext) {
+  const map = {}
+  for (const raw of Array.isArray(ext) ? ext : []) {
+    const text = String(raw ?? '')
+    const index = text.indexOf('=')
+    if (index <= 0) continue
+    map[text.slice(0, index)] = text.slice(index + 1)
+  }
+  return map
+}
+
+function quoteAuthorLabel(author) {
+  if (author === null || typeof author !== 'object') return ''
+  const name = author.member_nickname ?? author.username ?? author.nickname ?? author.name
+  return typeof name === 'string' ? name.trim().slice(0, 80) : ''
+}
+
+function quoteArkSummary(ark) {
+  if (ark === null || typeof ark !== 'object') return ''
+  const fields = ark.fields !== null && typeof ark.fields === 'object' ? ark.fields : {}
+  const parts = []
+  for (const value of [ark.prompt, ark.ark_name, fields.title, fields.desc, fields.tag, fields.nickname, fields.address]) {
+    const item = typeof value === 'string' ? value.trim() : ''
+    if (item.length > 0 && !parts.some((part) => part.includes(item) || item.includes(part))) parts.push(item)
+  }
+  return parts.join(' ').trim()
+}
+
+function collectQuotedElements(elements, acc, depth = 0) {
+  if (!Array.isArray(elements) || depth > 4) return
+  for (const element of elements) {
+    if (element === null || typeof element !== 'object') continue
+    const content = typeof element.content === 'string' ? element.content.trim() : ''
+    if (content.length > 0 && !acc.texts.includes(content)) acc.texts.push(content)
+    const ark = quoteArkSummary(element.ark_data)
+    if (ark.length > 0 && !acc.texts.includes(ark)) acc.texts.push(ark)
+    if (acc.author.length === 0) acc.author = quoteAuthorLabel(element.author)
+    if (Array.isArray(element.attachments)) {
+      for (const attachment of element.attachments) {
+        if (attachment === null || typeof attachment !== 'object') continue
+        acc.attachments.push({
+          filename: typeof attachment.filename === 'string' ? attachment.filename : '',
+          contentType: typeof attachment.content_type === 'string'
+            ? attachment.content_type
+            : (typeof attachment.contentType === 'string' ? attachment.contentType : ''),
+        })
+      }
+    }
+    if (Array.isArray(element.msg_elements)) collectQuotedElements(element.msg_elements, acc, depth + 1)
+  }
+}
+
+/** Extract the read-only quoted-message snapshot carried by QQ message_type=103 events. */
+function extractQuoteFromEvent(data) {
+  const elements = Array.isArray(data?.msg_elements) ? data.msg_elements : []
+  if (elements.length === 0) return undefined
+  const acc = { texts: [], attachments: [], author: '' }
+  collectQuotedElements(elements, acc)
+  const text = acc.texts.join('\n').trim()
+  if (text.length === 0 && acc.attachments.length === 0) return undefined
+  const scene = parseMessageSceneExt(data?.message_scene?.ext)
+  const quote = { text: text.slice(0, QUOTE_TEXT_LIMIT), attachments: acc.attachments.slice(0, 5) }
+  if (acc.author.length > 0) quote.author = acc.author
+  if (typeof scene.ref_msg_idx === 'string' && scene.ref_msg_idx.length > 0) quote.ref = scene.ref_msg_idx
+  return quote
+}
+
 /**
  * 剥掉群消息开头的 @机器人 前缀。
  * @param text - 原始消息文本。
@@ -96,6 +166,7 @@ export function normalizeEvent(frame) {
   if (frame.t === 'C2C_MESSAGE_CREATE') {
     const openid = String(data.author?.user_openid ?? '')
     if (openid.length === 0) return null
+    const quote = extractQuoteFromEvent(data)
     return {
       kind: 'c2c',
       messageId,
@@ -104,11 +175,13 @@ export function normalizeEvent(frame) {
       chatId: openid,
       timestamp,
       attachments,
+      ...(quote !== undefined ? { quote } : {}),
     }
   }
   if (frame.t === 'GROUP_AT_MESSAGE_CREATE') {
     const groupOpenid = String(data.group_openid ?? '')
     if (groupOpenid.length === 0) return null
+    const quote = extractQuoteFromEvent(data)
     return {
       kind: 'group',
       messageId,
@@ -117,6 +190,7 @@ export function normalizeEvent(frame) {
       chatId: groupOpenid,
       timestamp,
       attachments,
+      ...(quote !== undefined ? { quote } : {}),
     }
   }
   return null
