@@ -133,6 +133,8 @@ export interface GroupContextEntry {
   types: string[]
   /** Plain source text of the archived message, used only to suppress the current request's own group echo. */
   sourceText?: string
+  /** @ targets carried by this archived message (labels include the leading @). */
+  mentions?: string[]
   /** Rendered independent context block (includes the read-only marker and metadata). */
   text: string
 }

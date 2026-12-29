@@ -12,6 +12,9 @@ test('adapter archives event with media, dedupes and builds context (receive-onl
   const fakeFetch = (async (url: string, init?: any) => {
     const u = String(url)
     if (u.startsWith('https://multimedia.test/')) return new Response(png, { status: 200 })
+    if (u.endsWith('/get_group_member_info')) {
+      return new Response(JSON.stringify({ status: 'ok', retcode: 0, data: { card: '', nickname: 'Alice' } }), { status: 200 })
+    }
     calls.push({ url: u, body: init.body ? JSON.parse(init.body) : null })
     return new Response(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: calls.length } }), { status: 200 })
   }) as unknown as typeof fetch
@@ -30,6 +33,19 @@ test('adapter archives event with media, dedupes and builds context (receive-onl
   assert.equal(ingested!.message.media[0].status, 'stored')
   const again = await adapter.ingestEvent(event)
   assert.equal(again!.inserted, false)
+  const mentioned = await adapter.ingestEvent({
+    ...event,
+    message_id: 502,
+    message_seq: 11,
+    message: [
+      { type: 'at', data: { qq: '777' } },
+      { type: 'text', data: { text: ' 你好' } },
+    ],
+  })
+  assert.equal(mentioned!.inserted, true)
+  assert.ok(mentioned!.message.text.includes('@Alice'))
+  assert.ok(mentioned!.message.text.includes('你好'))
+  assert.deepEqual(mentioned!.message.segments.map((seg) => seg.type), ['mention', 'text'])
   assert.equal(await adapter.ingestEvent({ ...event, group_id: 999, message_id: 777 }), null)
   const filtered = new LlbotAdapter({
     apiBase: 'http://onebot.test', dbPath: path.join(dir, 'filter.sqlite'), mediaDir: path.join(dir, 'media2'),

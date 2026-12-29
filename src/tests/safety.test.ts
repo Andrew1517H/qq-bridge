@@ -59,7 +59,7 @@ test('tier guard allows private workspace and shared workspace, rejects other ch
   assert.ok(findEscapingPath({ path: path.join(other, 'x.md') }, privateDir, shared) !== undefined)
 })
 
-test('archive ignore rules use configured ids, not nicknames, and strip leading bot @ mentions', () => {
+test('archive ignore rules use configured ids, not nicknames, and keep @ targets for display', () => {
   const botText = msg({ userId: '10001', selfId: '99999', senderName: 'Bob', segments: [{ type: 'text', text: 'bot output' }], text: 'bot output' })
   assert.equal(shouldArchiveOneBotMessage(botText, settings()).reason, 'ignored-sender')
   const sameNickDifferentId = msg({ userId: '99999', senderName: '官方机器人', segments: [{ type: 'text', text: 'hi' }], text: 'hi' })
@@ -85,7 +85,8 @@ test('archive ignore rules use configured ids, not nicknames, and strip leading 
   const withBody = msg({ segments: [{ type: 'at', qq: '10001' }, { type: 'text', text: ' 请看这个 ' }], text: ' 请看这个 ' })
   const kept = shouldArchiveOneBotMessage(withBody, settings())
   assert.equal(kept.archive, true)
-  assert.deepEqual(kept.message.segments.map((seg) => seg.type), ['text'])
+  assert.deepEqual(kept.message.segments.map((seg) => seg.type), ['mention', 'text'])
+  assert.ok(kept.message.text.includes('@10001'))
   assert.ok(kept.message.text.includes('请看这个'))
   const otherAt = stripLeadingBotMentions(msg({ segments: [{ type: 'at', qq: '777' }, { type: 'text', text: ' hello' }] }), ['10001'])
   assert.equal(otherAt.stripped, false)
@@ -103,7 +104,7 @@ test('settings aliases load legacy files/keys and allow clearing ignored ids', (
   const noIgnoreSelf = normalizeOneBotSettings({ ignoreSelf: false }, DEFAULT_ONEBOT_SETTINGS)
   assert.equal(noIgnoreSelf.ignoreSelf, false)
   const sanitized = sanitizeArchiveMessage(msg({ segments: [{ type: 'at', qq: '10001' }, { type: 'text', text: ' hi' }], text: '' }), cleared)
-  assert.equal(sanitized.message.text, 'hi')
+  assert.equal(sanitized.message.text, '@10001 hi')
 })
 
 test('whole-group authorization records pending groups and never requires per-member pairing', async () => {

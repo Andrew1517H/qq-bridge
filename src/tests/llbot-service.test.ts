@@ -115,6 +115,37 @@ test('LlbotService exports mapped group history into workspace chat-history', ()
   rmSync(dir, { recursive: true, force: true })
 })
 
+test('archive backfill restores @ labels that older rows lost', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-mention-backfill-'))
+  const archive = new MessageArchive(path.join(dir, 'db.sqlite'))
+  const raw = {
+    time: 1767000000, self_id: 10001, post_type: 'message', message_type: 'group', message_id: 'm1', message_seq: 12,
+    group_id: 123, user_id: 42, sender: { user_id: 42, nickname: 'Bob' }, message_format: 'array',
+    message: [
+      { type: 'at', data: { qq: '10001' } },
+      { type: 'at', data: { qq: '20002' } },
+      { type: 'text', data: { text: ' 你俩是什么关系？' } },
+    ],
+  }
+  archive.insertMessage({
+    groupId: '123', messageId: 'm1', userId: '42', senderName: 'Bob', timestamp: 1767000000000,
+    segments: [{ type: 'text', text: '你俩是什么关系？' }], text: '你俩是什么关系？', raw, origin: 'member',
+  } as any)
+  const svc = new LlbotService({ settings: baseSettings({ groupMap: { 'openid-a': '123' }, ignoreUserIds: ['20002'] }), accessToken: 'tok' })
+  svc.adapter = {
+    archive,
+    resolveMentionName: async (_groupId, userId) => userId === '10001' ? '奶蛙[接收端]' : '奶蛙[发射端]',
+  }
+  svc.selfId = '10001'
+  assert.equal(await svc.backfillMentionHistory(), 1)
+  const restored = archive.getMessageById('123', 'm1')!
+  assert.match(restored.text, /@奶蛙\[接收端\] @奶蛙\[发射端\] 你俩是什么关系？/u)
+  assert.deepEqual(restored.segments.map((seg) => seg.type), ['mention', 'mention', 'text'])
+  assert.equal(await svc.backfillMentionHistory(), 0)
+  archive.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
 test('history query is scoped to the current mapped group, hides self/bot by default and requires a narrowed search', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-qhistory-'))
   const archive = new MessageArchive(path.join(dir, 'db.sqlite'))
@@ -187,7 +218,10 @@ test('workspace history is scoped to its mapped chat and paginates/searchable wi
   }), 'utf8')
   const archive = new MessageArchive(path.join(archiveDir, 'messages.sqlite'))
   const msg = (groupId, id, userId, text, timestamp, origin = 'member') => ({ kind: 'group', groupId, messageId: id, seq: id, userId, senderName: `user-${userId}`, timestamp, segments: [{ type: 'text', text }], origin } as any)
-  archive.insertMessage(msg('123', 'm1', '42', 'hello cat', 1000))
+  archive.insertMessage({
+    ...msg('123', 'm1', '42', 'hello cat', 1000),
+    segments: [{ type: 'mention', userId: '777', name: 'Alice' }, { type: 'text', text: ' hello cat' }],
+  })
   archive.insertMessage(msg('123', 's1', '100', 'self note', 2000, 'self'))
   archive.insertMessage(msg('123', 'o1', '200', 'official note', 3000, 'official-bot'))
   archive.insertMessage(msg('456', 'x1', '42', 'other group secret', 4000))
@@ -226,6 +260,7 @@ test('workspace history is scoped to its mapped chat and paginates/searchable wi
   assert.equal(second.ok, true)
   assert.deepEqual(second.messages.map((message) => message.id), ['m1'])
   assert.equal(second.hasMore, false)
+  assert.match(second.messages[0].text, /^@Alice hello cat$/u)
 
   const searched = bridge.historyForWorkspace({ cwd: wsA, query: 'cat' })
   assert.equal(searched.ok, true)

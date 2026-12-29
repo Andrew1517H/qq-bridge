@@ -12,7 +12,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 |---|---|
 | `src/core/` | 纯 TS 核心：消息/段类型、SQLite 归档（`node:sqlite`）、SHA-256 内容寻址媒体存储、归档上下文构建、回复分片、GitHub 更新检测。 |
 | `src/adapters/onebot/` | OneBot 11 只读 HTTP 查询与 WebSocket 事件订阅（自动重连、可选 access token）。 |
-| `src/adapters/llbot/` | OneBot 群归档适配器（兼容旧目录/导出名）：归一化 OneBot 11 事件、剥离开头 @ 机器人提及、下载会过期媒体并做 URL/大小/路径安全校验、归档；提供 `buildContext()`。无发送 API。 |
+| `src/adapters/llbot/` | OneBot 群归档适配器（兼容旧目录/导出名）：归一化 OneBot 11 事件、在归档/展示文本中保留 @ 对象并过滤纯 @ 噪音、下载会过期媒体并做 URL/大小/路径安全校验、归档；提供 `buildContext()`。无发送 API。 |
 | `src/plugin/` | DSH 插件（QQ 官方机器人 API v2）：每聊天工作区/权限档隔离、共享工作区边界、可配置路径层、斜杠命令、媒体；内置 OneBot 群归档服务与只读上下文注入。 |
 | `src/cli/` | 更新检测、OneBot 就绪探测、独立归档守护进程。 |
 | `src/tests/` | `node --test` 测试：分片、归一化、归档/上下文、媒体安全、更新检测、回复流、上下文角色、共享工作区、忽略规则、路径配置、部署配置、客户端构建与工作区 QQ 聊天记录浮窗。 |
@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 63 个 node:test 用例
+npm test            # 构建 + 64 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```

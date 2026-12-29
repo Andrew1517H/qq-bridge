@@ -261,6 +261,9 @@ export class GroupContextManager {
       origin: message.origin ?? 'member',
       types: detectContentTypes(message.segments),
       sourceText: message.text,
+      mentions: (message.segments || [])
+        .filter((seg) => seg.type === 'mention' || seg.type === 'mention_all')
+        .map((seg) => seg.type === 'mention_all' ? '@全体成员' : `@${seg.name || '群成员'}`),
       text,
     }))
     let text = entries.length > 0 ? `${header}\n\n${entries.map((entry) => entry.text).join('\n\n')}` : header

@@ -44,6 +44,9 @@ export class LlbotAdapter {
   private started = false
   /** Bot's own QQ id, captured from the first ingested event. */
   selfId?: string
+  /** Optional own display name (from get_login_info) used when labelling a self mention. */
+  selfName?: string
+  private readonly mentionNameCache = new Map<string, string>()
 
   constructor(options: LlbotAdapterOptions) {
     this.client = new OneBotClient(options)
@@ -78,6 +81,10 @@ export class LlbotAdapter {
     const existing = this.archive.getMessageById(candidate.groupId, candidate.messageId)
     if (existing) return { inserted: false, message: existing }
     const segments = await Promise.all(candidate.segments.map(async (seg) => {
+      if (seg.type === 'mention' && !seg.name && seg.userId) {
+        const name = await this.resolveMentionName(candidate.groupId, seg.userId, candidate.selfId)
+        if (name) return { ...seg, name } as typeof seg
+      }
       if (!isMediaSegment(seg)) return seg
       const kind: MediaKind = seg.type === 'image'
         ? (seg.subType === 'sticker' ? 'sticker' : 'image')
@@ -110,6 +117,38 @@ export class LlbotAdapter {
       try { await handler(result.inserted ? message : null, candidate) } catch { /* isolate handler errors */ }
     }
     return { inserted: result.inserted, message }
+  }
+
+  /**
+   * Label an @ target by display name: prefer an archived sender name, then the bot's own
+   * login nickname, and finally a bounded OneBot member-info lookup. Failures fall back
+   * to no name rather than dropping the mention.
+   */
+  async resolveMentionName(groupId: string, userId: string, ownId?: string): Promise<string | undefined> {
+    const id = String(userId ?? '').trim()
+    if (!id) return undefined
+    const key = `${groupId}:${id}`
+    const cached = this.mentionNameCache.get(key)
+    if (cached) return cached
+    let name = ''
+    if (this.selfName && (id === String(this.selfId ?? '') || (ownId && id === String(ownId)))) {
+      name = this.selfName
+    }
+    if (!name) name = this.archive.senderNameFor(groupId, id)
+    if (!name) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const info = await Promise.race([
+          this.client.getGroupMemberInfo(groupId, id),
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 1500) }),
+        ])
+        name = String((info as any)?.card || (info as any)?.nickname || '').trim()
+      } catch { /* member-info is best effort */ }
+      finally { if (timer) clearTimeout(timer) }
+    }
+    if (!name) return undefined
+    this.mentionNameCache.set(key, name)
+    return name
   }
 
   /** Start listening to OneBot WS events and archive them. Ingest errors are emitted to optional onError. */

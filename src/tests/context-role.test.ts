@@ -193,20 +193,26 @@ test('the current official request echoed into the group archive is not injected
   const bridge = new QqBridge(ctx, config, () => {})
   const entries = [
     { groupId: '123', messageId: 'older', seq: '1', timestamp: 1700000000000, userId: '7', senderName: 'Alice', types: ['text'], sourceText: '上一句', text: '[2026-01-01 00:00] Alice (#7): 上一句' },
-    { groupId: '123', messageId: 'echo', seq: '2', timestamp: 1700000005000, userId: '8', senderName: 'Bob', types: ['text'], sourceText: '你现在能干什么', text: '[2026-01-01 00:00] Bob (#8): 你现在能干什么' },
+    { groupId: '123', messageId: 'echo', seq: '2', timestamp: 1700000005000, userId: '8', senderName: 'Bob', types: ['text', 'mention'], sourceText: '@Alice 你现在能干什么', mentions: ['@Alice'], text: '[2026-01-01 00:00] Bob (#8): @Alice 你现在能干什么' },
   ]
   ;(bridge as any).llbot = { contextForOfficialChat: () => ({ groupId: '123', text: '', messages: 2, entries, truncated: false }) }
   const seen = []
   const fakeAgent = { inject: (m) => seen.push(m), followup: () => {} }
   bridge.ensureAgent = async () => ({ agent: fakeAgent })
-  bridge.buildContent = async () => ({ blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } })
+  const prompts = []
+  bridge.buildContent = async (_message, prompt) => {
+    prompts.push(prompt)
+    return { blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } }
+  }
   bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
   const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '你现在能干什么', timestamp: 1700000005000 }
   await bridge.runTurnOnce(message, 'session-echo', { key: 'group:openid-a', dir: '/tmp/chat-echo', sharedDir: null, tierName: 'guest', tier: {}, preset: null })
   assert.deepEqual(seen.filter((item) => item.source.kind === 'qq-group-archive').map((item) => item.source.messageId), ['older'])
   assert.equal(seen.filter((item) => item.source.kind === 'qq-bridge-context').length, 1)
+  assert.ok(prompts[0].includes('@Alice 你现在能干什么'))
+  assert.ok(prompts[0].includes('【当前请求 · 仅按此条用户消息执行】'))
   // Only the newest matching echo is removed; older identical messages stay available.
-  const duplicate = { ...entries[1], messageId: 'echo2', timestamp: 1700000004000, text: '[2026-01-01 00:00] Bob (#8): 你现在能干什么' }
+  const duplicate = { ...entries[1], messageId: 'echo2', timestamp: 1700000004000, text: '[2026-01-01 00:00] Bob (#8): @Alice 你现在能干什么' }
   assert.deepEqual(bridge.excludeTriggeringArchiveEntry([duplicate, ...entries], { text: '你现在能干什么', timestamp: 1700000005000 }).map((e) => e.messageId), ['echo2', 'older'])
 })
 
