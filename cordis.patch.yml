@@ -18,7 +18,7 @@
 # **不进模型**（所以又快又不烧 token）。改动类命令（/new /model /think /stop）只对 owner 档开放；
 # 运维类命令（allow / revoke / approve / bind）仍只在 DSH 侧的 /qq。
 #
-# r30 的出站图片：模型在回复里**独占一行**写 `[[img: 相对路径]]`，桥接把标记剥掉、把那个
+# 出站图片：模型在回复里**独占一行**写 `[[img: 相对路径]]`，桥接把标记剥掉、把那个
 # 文件按分片上传（upload_prepare → PUT 分片 → upload_part_finish → files 合并）拿到
 # file_info，再用 msg_type 7 的富媒体消息发出去。走分片而不是 URL 直传，是因为本地文件
 # 没有公网地址；路径必须是**这个聊天工作区内**的文件，越界一律拒绝。
@@ -31,10 +31,15 @@
       # config:
       #   enabled: false              # 打开才会连 gateway
       #   allowFrom: []               # QQ openid 白名单，'*' 表示全放行
+      #   # 路径示例全部使用占位符；实例值放在仓库外 instance.yaml（默认 ${DSH_HOME}/qq-bridge/instance.yaml，
+      #   # 或 QQ_BRIDGE_INSTANCE_CONFIG）。支持 ${DSH_HOME}/${HOME}/${CONFIG_DIR}/${INSTANCE_ROOT} 等占位符与 ~；
+      #   # 相对路径按实例配置文件所在目录解析。
       #   perChatWorkspace: true      # 每个聊天一个独立工作区目录（默认 false = 全部共用 workspacePath）
-      #   workspaceRoot: C:\workspace-qq    # 每聊天工作区落在 <root>/<kind>-<id>（默认取 workspacePath）
-      #   workspacePath: C:\workspace-qq    # 共用模式下的唯一工作目录，也是 workspaceRoot 的兜底
-      #   sharedWorkspacePath: ''     # 可选跨群共享目录（非私密；不能与 workspaceRoot 重叠，也不能是 / 或 dshHome 或其父目录）
+      #   workspaceRoot: ${INSTANCE_ROOT}/qq-workspaces  # 每聊天工作区落在 ${INSTANCE_ROOT}/qq-workspaces/<kind>-<id>（默认取 workspacePath）
+      #   workspacePath: ${INSTANCE_ROOT}/qq-workspace   # 共用模式下的唯一工作目录，也是 workspaceRoot 的兜底
+      #   workspaceTemplateDir: ${INSTANCE_ROOT}/qq-template  # 新工作区模板目录（可留空）
+      #   sharedWorkspacePath: ${INSTANCE_ROOT}/qq-shared    # 可选跨群共享目录（非私密；不得与 workspaceRoot/dshHome 重叠或包含）
+      #   chatHistoryDir: chat-history/onebot  # 每个聊天工作区内的聊天记录相对子路径（不能是绝对路径或含 ..）
       #   attachToWorkspace: true     # 挂进它的工作区，好出现在侧边栏；每聊天模式下会为每个目录登记一个项目
       #   permissions:
       #     defaultTier: guest        # 没在 users 里列出的聊天用哪档：owner / guest / readonly
@@ -53,11 +58,11 @@
       #   agentPreset: standard       # QQ 会话挂哪个 agent 预设；省略则用注册表的默认预设
       #   attachments: true           # 图片附件进用户消息
       #   maxImageBytes: 8388608      # 单张图片下载上限
-      #   images: true                # 允许 [[img: 相对路径]] 把工作区里的文件发到 QQ（r30）
-      #   maxMediaBytes: 20971520     # 出站单个文件的上限；超过就不上传（r30）
+      #   images: true                # 允许 [[img: 相对路径]] 把工作区里的文件发到 QQ
+      #   maxMediaBytes: 20971520     # 出站单个文件的上限；超过就不上传
       #   replyTimeoutMs: 600000      # 等一轮回复的上限（默认 10 分钟；QQ 被动回复窗口 5 分钟由分段补发兜底）
       #   stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 }  # 安全分段：仅单 attempt、无工具调用、已确认的最终长回复在跑满 firstDelayMs 后按严格衔接片段逐条发送；不发送未确认草稿、不拼接 attempt
-      #   interruptOnInbound: true    # 上一轮还在跑时，新消息先 cancel 旧回合再排队（r31）
+      #   interruptOnInbound: true    # 上一轮还在跑时，新消息先 cancel 旧回合再排队
       #   # OneBot 群归档（只收不发；从不发送，也不触发 DSH）：官方群被 @ 时每条归档独立注入为只读上下文，当前请求才是唯一 user 消息。
       #   onebot:                    # 旧键 llbot 仍兼容；两键指向同一归一化对象
       #     enabled: false
@@ -75,4 +80,15 @@
       #     context: { limit: 30, maxChars: 12000, includeMediaPaths: true }
       #     historyLimit: 500         # 导出到 chat-history/onebot/ 的条数
       #   credentialRefs: { appId: QQ_BOT_APP_ID, clientSecret: QQ_BOT_CLIENT_SECRET }
-      #   dshHome: C:\Users\tester\.dsh   # 状态文件 <dshHome>/qq-bridge/state.json 的位置（默认 DSH_HOME 或 ~/.dsh）
+      #   # 所有路径默认值只含字段名/相对子路径；路径优先级：环境变量 DSH_HOME/QQ_BRIDGE_INSTANCE_ROOT/INSTANCE_ROOT
+      #   # > 实例配置文件 > profile 配置 > 安全默认值。
+      #   dshHome: ${HOME}/.dsh              # DSH home（也可用 DSH_HOME 或仓库外实例配置）
+      #   instanceRoot: ${HOME}/qq-instance  # 实例根目录（默认等于 dshHome）
+      #   dataRoot: ${DSH_HOME}/qq-bridge    # 插件数据根目录
+      #   settingsFile: ${DSH_HOME}/qq-bridge/onebot-settings.json
+      #   legacySettingsFile: ${DSH_HOME}/qq-bridge/llbot-settings.json
+      #   stateFile: ${DSH_HOME}/qq-bridge/state.json   # 白名单/配对码/聊天映射状态
+      #   archiveDir: ${DSH_HOME}/qq-bridge/onebot
+      #   legacyArchiveDir: ${DSH_HOME}/qq-bridge/llbot
+      #   mediaDir: ${ARCHIVE_DIR}/media
+      #   # onebot.dataDir 仍兼容，作为 archiveDir 的旧别名。

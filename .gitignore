@@ -6,5 +6,10 @@ dist/
 *.bak-*
 .env
 .env.*
+deploy.env
+deploy.env.local
+instance.yaml
+instance.yml
+instance.json
 *.pem
 *.key

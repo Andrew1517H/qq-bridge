@@ -27,20 +27,34 @@ The legacy JavaScript source was migrated to TypeScript under `src/plugin/*.ts` 
 | `src/plugin/reply-stream.ts` | Pure per-turn stream bookkeeping, attempt dedupe/ordering, safe segmentation helpers |
 | `src/plugin/qq-commands.ts` | QQ-side slash commands (including model and reasoning effort selection) |
 | `src/plugin/tenancy.ts` | Per-chat workspace derivation, shared workspace validation, permission guards, workspace/chat-history notes |
+| `src/plugin/paths.ts` | Unified path templates, external instance config loading, path validation and safe defaults |
 | `src/plugin/qq-onboard.ts` | Pure protocol part of the onboarding flow |
 | `src/plugin/llbot-service.ts` | OneBot archive service (legacy file name): ingest filter, ignore rules, archive stats, group map and official-bot context lookup (no send methods) |
 | `src/plugin/index.ts` | Plugin entry, Config, `/qq` command and settings API |
 | `src/plugin/client.ts` | DSH settings page client (React, `window.__ModuleLoader__`) |
 
-Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (39 cases).
+Core/adapter and plugin-build checks live in `src/tests/` and run through `npm test` (49 cases).
 
 ## Configuration
 
 Use DSH credential references `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`; the archive token uses `LLBOT_ACCESS_TOKEN` by default (legacy credential name kept; `ONEBOT_ACCESS_TOKEN` is also accepted by CLIs); never commit plaintext credentials. Configuration keys and defaults are defined by `Config` in `src/plugin/index.ts` and documented in `cordis.patch.yml`: workspace paths, `sharedWorkspacePath`, permission tiers, markdown, safe streaming, attachments, images, timeouts, `interruptOnInbound`, `onebot`/`llbot` groups/users/ignoreUserIds/ignoreSenders/triggerWords/ignoreSelf/messageTypes/groupMap/context. Settings page zh/en copy lives in `STRINGS` in `src/plugin/client.ts`; rendering code only references keys.
 
+### Path configuration
+
+All path fields are optional and resolved by `src/plugin/paths.ts`: `dshHome`, `instanceRoot`, `dataRoot`, `settingsFile`, `legacySettingsFile`, `stateFile`, `archiveDir`, `legacyArchiveDir`, `mediaDir`, `workspacePath`, `workspaceRoot`, `workspaceTemplateDir`, `sharedWorkspacePath`, and `chatHistoryDir` (relative inside each chat workspace, default `chat-history/onebot`; `onebot.dataDir` remains a legacy alias for `archiveDir`). Built-in defaults are placeholders/relative subpaths only, for example `dataRoot: ${dshHome}/qq-bridge`, `settingsFile: ${dataRoot}/onebot-settings.json`, `stateFile: ${dataRoot}/state.json`, `archiveDir: ${dataRoot}/onebot`, `workspaceRoot: ${instanceRoot}/workspaces`; `workspaceRoot` falls back to `workspacePath` when omitted. No machine absolute path is compiled into the program.
+
+Templates support `${dshHome}`, `${home}`, `${configDir}`, `${instanceRoot}`, other path-field names, and upper-case aliases such as `${DSH_HOME}`, `${INSTANCE_ROOT}`, `${DATA_ROOT}`, `${ARCHIVE_DIR}`, `${MEDIA_DIR}`, `${SHARED_WORKSPACE}`; `~` expands to home. Relative paths resolve against the directory of the instance config file. Undefined variables, empty/non-absolute/malformed/control-character paths, cyclic references and shared workspace overlap with `workspaceRoot` or `dshHome` raise explicit errors. After resolution, the real absolute paths still go through tenancy's shared-workspace validation and permission guards.
+
+Keep instance-specific values in a file outside the repository. Copy [instance.example.yaml](instance.example.yaml) to `${DSH_HOME}/qq-bridge/instance.yaml` (`.yml`/`.json` also accepted), or set `QQ_BRIDGE_INSTANCE_CONFIG=/absolute/path/to/instance.yaml`. The file can be edited independently of source. Path-field priority is: environment overrides (`DSH_HOME`, `QQ_BRIDGE_INSTANCE_ROOT` / `INSTANCE_ROOT`) > instance config file > profile config > safe built-in defaults. Non-path keys in the instance file (for example `perChatWorkspace`, `ignoreSenders`, `onebot.*`, `permissions.*`) are deep-merged over the profile, with the instance file winning. The instance file is located from the current `dshHome` (`DSH_HOME` > profile `dshHome` > `~/.dsh`) unless `QQ_BRIDGE_INSTANCE_CONFIG` is set.
+
+Deployment uses a separate external config, [deploy.env.example](deploy.env.example), read by `scripts/deploy-plugin.sh` (default search `${DSH_HOME}/qq-bridge/deploy.env`, then the checkout's untracked `deploy.env`; `DEPLOY_ENV` selects an explicit file). Required: `PLUGIN_DIR`; supported: `REPO_DIR`, `PACKAGE_NAME`, `DSH_HOME`, `DSH_SERVICE`, `BACKUP_DIR`, `STAGE_ROOT`, `RUN_TESTS`, `RESTART`, `PULL`. Explicit environment variables override file values. The script keeps test, backup, stage/atomic swap, identity rename and failed-restart rollback behavior.
+
 ## Compatibility and migration
 
-- Existing `llbot-settings.json`, `llbot-settings.json`-era config key `llbot`, `LLBOT_ACCESS_TOKEN`, archive directory `<dshHome>/qq-bridge/llbot`, old archive DB, old workspace sessions and old `chat-history/llbot/` files are kept. New settings save to `onebot-settings.json` and mirror the legacy file for rollback.
+- Existing `llbot-settings.json`, `llbot-settings.json`-era config key `llbot`, `LLBOT_ACCESS_TOKEN`, archive directory `${DATA_ROOT}/llbot`, old archive DB, old workspace sessions and old `chat-history/llbot/` files are kept. New settings save to `onebot-settings.json` and mirror the legacy file for rollback.
+- External instance config migration: copy the placeholders from `instance.example.yaml` to `${DSH_HOME}/qq-bridge/instance.yaml` (or `QQ_BRIDGE_INSTANCE_CONFIG`) and fill the old profile path values there; the instance file, environment overrides, profile compatibility and safe defaults follow the documented priority. The canonical `archiveDir` (default `${DATA_ROOT}/onebot`) is preferred when present; if it does not exist, the legacy `legacyArchiveDir` (default `${DATA_ROOT}/llbot`) is reused with its `messages.sqlite` and media. Nothing is moved or deleted automatically. Settings/state files, legacy settings fallback and old sessions remain compatible; `chatHistoryDir` defaults to `chat-history/onebot` and old `chat-history/llbot/` exports are untouched.
+- Rollback: keep the previous plugin directory (the deploy script retains `${PLUGIN_DIR}.pre-<timestamp>`), restore it and the previous external `deploy.env`/`instance.yaml`, and restart the DSH service. Deploying restarts the DSH service and rotates its web login token.
+- Migration verification: run `npm test`, deploy with `RUN_TESTS=1 RESTART=0` first if desired, confirm the resolved paths in `GET /api/qq-bridge` (`paths`) point at the intended instance locations, confirm archive/settings/state files are found (or legacy fallback is active), and confirm shared-workspace boundaries before enabling live QQ traffic.
 - New canonical names: `onebot` config alias, `setOneBotSettings` action, `connectOneBot`/`stopOneBot`/`onebotSnapshot`, `OneBotArchiveService`, `normalizeOneBotSettings`, `shouldArchiveOneBotMessage`, `resolveOneBotGroupId`. Legacy aliases remain.
 - Old archived messages written before ignore rules exist are not deleted automatically; administrators can optionally purge known official-bot records from the local SQLite archive without re-ingesting them.
 

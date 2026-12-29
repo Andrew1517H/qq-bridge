@@ -1,0 +1,40 @@
+# qq-bridge external instance config example (placeholders only).
+#
+# Copy this file OUTSIDE the repository, for example to:
+#   ${DSH_HOME}/qq-bridge/instance.yaml
+# or point the plugin at an explicit file with:
+#   QQ_BRIDGE_INSTANCE_CONFIG=/absolute/path/to/instance.yaml
+# (.yml and .json are also accepted for the default instance.yaml search.)
+#
+# Path-field priority:
+#   environment overrides (DSH_HOME, QQ_BRIDGE_INSTANCE_ROOT / INSTANCE_ROOT)
+#   > this instance file > plugin profile config > safe built-in defaults.
+# Non-path keys below are deep-merged over the profile config by this file.
+# Relative paths resolve against the directory containing this file.
+# Supported placeholders: ${dshHome}, ${home}, ${configDir}, ${instanceRoot},
+# and upper-case aliases such as ${DSH_HOME}, ${INSTANCE_ROOT}, ${DATA_ROOT},
+# ${ARCHIVE_DIR}, ${MEDIA_DIR}, ${SHARED_WORKSPACE}; "~" expands to HOME.
+# Never commit a populated copy of this file.
+
+dshHome: ${HOME}/.dsh
+instanceRoot: ${HOME}/qq-instance
+dataRoot: ${DSH_HOME}/qq-bridge
+settingsFile: ${DSH_HOME}/qq-bridge/onebot-settings.json
+legacySettingsFile: ${DSH_HOME}/qq-bridge/llbot-settings.json
+stateFile: ${DSH_HOME}/qq-bridge/state.json
+archiveDir: ${DSH_HOME}/qq-bridge/onebot
+legacyArchiveDir: ${DSH_HOME}/qq-bridge/llbot
+mediaDir: ${ARCHIVE_DIR}/media
+workspacePath: ${INSTANCE_ROOT}/qq-workspace
+workspaceRoot: ${INSTANCE_ROOT}/qq-workspaces
+workspaceTemplateDir: ${INSTANCE_ROOT}/qq-template
+# Optional cross-group shared directory; it must not overlap workspaceRoot or dshHome.
+# sharedWorkspacePath: ${INSTANCE_ROOT}/qq-shared
+chatHistoryDir: chat-history/onebot
+
+# Non-path settings use the same names as the plugin profile Config.
+perChatWorkspace: true
+ignoreSenders: []
+onebot:
+  enabled: false
+  historyLimit: 500

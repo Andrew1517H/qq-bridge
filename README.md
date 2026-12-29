@@ -13,9 +13,9 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 | `src/core/` | Pure TS core: message/segment types, SQLite archive (`node:sqlite`), SHA-256 content-addressed media store, archive context builder, reply chunking, GitHub update check. |
 | `src/adapters/onebot/` | OneBot 11 read-only HTTP queries and WebSocket event subscription (auto reconnect, optional access token). |
 | `src/adapters/llbot/` | OneBot group archive adapter (legacy folder/export names kept): normalizes OneBot 11 events, strips leading bot mentions, downloads expiring media with size/URL safety checks, archives them; exposes `buildContext()`. No send API. |
-| `src/plugin/` | DSH plugin (QQ Official Bot API v2): per-chat workspace/permission isolation, shared workspace boundary, slash commands, media; includes the receive-only OneBot archive service and read-only context injection. |
+| `src/plugin/` | DSH plugin (QQ Official Bot API v2): per-chat workspace/permission isolation, shared workspace boundary, configurable path layer, slash commands, media; includes the receive-only OneBot archive service and read-only context injection. |
 | `src/cli/` | Update check, OneBot readiness probe, standalone archive daemon. |
-| `src/tests/` | `node --test` suites for chunking, normalization, archive/context, media safety, update check, reply streaming, context roles, shared workspaces, ignore rules and client build. |
+| `src/tests/` | `node --test` suites for chunking, normalization, archive/context, media safety, update check, reply streaming, context roles, shared workspaces, ignore rules, path config, deploy config and client build. |
 
 ## Requirements
 
@@ -28,7 +28,7 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 39 node:test cases
+npm test            # build + 49 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```
@@ -70,12 +70,20 @@ Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH s
 
 Reply streaming is safe: transient attempt text is never sent before the turn ends, and attempts are never concatenated. Only a confirmed single-attempt, tool-call-free final reply of a turn that already ran `stream.firstDelayMs` may be split into serial segments; everything else is sent once as the final reply.
 
+## Path configuration and migration
+
+All plugin paths are configurable with `${DSH_HOME}`, `${HOME}`, `${CONFIG_DIR}`, `${INSTANCE_ROOT}`, `${dshHome}`, `${dataRoot}`, `${archiveDir}`, `${SHARED_WORKSPACE}` and related aliases; `~` and relative paths are supported, and relative paths resolve against the instance config file's directory. Fields: `dshHome`, `instanceRoot`, `dataRoot`, `settingsFile`, `legacySettingsFile`, `stateFile`, `archiveDir`, `legacyArchiveDir`, `mediaDir`, `workspacePath`, `workspaceRoot`, `workspaceTemplateDir`, `sharedWorkspacePath`, `chatHistoryDir` (default `chat-history/onebot`). Built-in defaults contain only field names and relative subpaths; resolved paths still pass tenancy validation (shared workspace overlap with `workspaceRoot`/`dshHome` is rejected with an explicit error).
+
+Copy [instance.example.yaml](instance.example.yaml) outside the repository to `${DSH_HOME}/qq-bridge/instance.yaml` (or set `QQ_BRIDGE_INSTANCE_CONFIG`), then edit the placeholders. Priority: environment (`DSH_HOME`, `QQ_BRIDGE_INSTANCE_ROOT`/`INSTANCE_ROOT`) > instance file > profile config > safe defaults; non-path keys in the instance file deep-merge over the profile. The instance file can be edited without changing source.
+
+Migration: legacy `llbot-settings.json`, `llbot` config key, `LLBOT_ACCESS_TOKEN`, the `llbot` archive directory, `chat-history/llbot/` exports and old sessions keep working. The legacy archive directory is reused when the default canonical `archiveDir` does not exist; no data is moved or deleted automatically. Copy the old profile path values into the external instance file, verify, deploy, and roll back by restoring the previous plugin directory/config if needed. Details are in [PLUGIN.md](PLUGIN.md) and [docs/onebot-group-archive.md](docs/onebot-group-archive.md).
+
 Protocol details and the live verification checklist are in [docs/onebot-group-archive.md](docs/onebot-group-archive.md). Standalone CLIs: `npm run onebot:probe -- --group <group-id> --wait 30 --count 1`, `npm run onebot:archive` (legacy `llbot:probe`/`llbot:archive` scripts remain).
 
 ## CI/CD
 
 - GitHub Actions (`.github/workflows/ci.yml`) runs Node 24 `npm ci && npm test` plus a secret-pattern scan on push/PR to `main` and manual dispatch.
-- CD is explicit and pull-based: run `bash scripts/deploy-plugin.sh` on the host (`PULL=1` pulls `main` first). It tests, backs up, swaps the deployed plugin directory while keeping the profile package identity, restarts DSH, and rolls back on failure. See [AGENTS.md](AGENTS.md).
+- CD is explicit and pull-based: copy [deploy.env.example](deploy.env.example) outside the repo (for example `${DSH_HOME}/qq-bridge/deploy.env`, or set `DEPLOY_ENV`) and set `PLUGIN_DIR` plus optional `REPO_DIR`, `PACKAGE_NAME`, `DSH_HOME`, `DSH_SERVICE`, `BACKUP_DIR`, `STAGE_ROOT`, `RUN_TESTS`, `RESTART`, `PULL`. Explicit environment variables override the file. Run `bash scripts/deploy-plugin.sh` on the host (`PULL=1` pulls `main` first); it tests, backs up, swaps the deployed plugin directory while keeping the profile package identity, restarts DSH, and rolls back on failure. See [AGENTS.md](AGENTS.md).
 - No npm publish; depend via git or a pinned commit.
 
 ## Status and limits

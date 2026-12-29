@@ -16,7 +16,7 @@
  *   op 6 恢复、op 7 要求重连、op 9 会话失效
  * - 发消息：POST /v2/users/{openid}/messages 或 /v2/groups/{group_openid}/messages
  *   body {content, msg_type: 0, msg_seq}；被动回复还要带 msg_id（入站消息 id）
- * - 发富媒体（r30）：本地文件走分片上传换 `file_info`，再用 msg_type 7 + media.file_info 发送。
+ * - 发富媒体：本地文件走分片上传换 `file_info`，再用 msg_type 7 + media.file_info 发送。
  *   顺序是 upload_prepare → 逐片 PUT 预签名 URL → upload_part_finish → files（合并）→ messages。
  *   分片上传因此不需要文件有公网 URL，本地文件也能发。
  */

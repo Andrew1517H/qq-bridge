@@ -1,11 +1,11 @@
 // @ts-nocheck — legacy plugin code migrated from JavaScript; typed API wrappers live in src/core.
 /**
- * `@local/dsh-qq-bridge-r25` 的客户端半边：设置里的「QQ 接入」页。
+ * `@local/dsh-qq-bridge` 的客户端半边：设置里的「QQ 接入」页。
  *
  * 与个人记忆页同一套路：bundle 的客户端半边只拿到 `factory(require)`，没有 Host RPC，
  * 所以数据全走 Host 那条已认证的 `/api/qq-bridge` 路由；只 require `react`，
  * 颜色只用 `--dsw-alias-*` 主题 token，不加载任何 Harness 客户端包
- * （`package.json` 的 `dsh.client.inject` 只声明激活顺序，不 import 那些包）。
+ * （`package.json` 的 `dsh.client.inject` 只声明激活顺序，不依赖那些包）。
  *
  * 这一页把桥接的全部可操作面都摆出来了：状态、凭据、白名单、待批配对码、
  * 聊天→会话映射，以及一个不需要真实 QQ 就能跑通链路的模拟器。

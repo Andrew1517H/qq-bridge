@@ -14,7 +14,7 @@
  * - **入站消息按 source.kind = 'user' 进入会话**：QQ 那头真的是人在打字，应当被当成用户消息。
  * - **回复从持久事件里取**：监听 `session/event` 的 `assistant/message`，拿这一段回合最后一条有文本的消息。
  * - **同一个聊天串行**：一次只跑一轮，排队后续消息，避免并发回合互相踩。
- * - **出站图片（r30）**：模型在回复里单独占一行写 `[[img: 相对路径]]`，桥接把标记剥掉、
+ * - **出站图片**：模型在回复里单独占一行写 `[[img: 相对路径]]`，桥接把标记剥掉、
  *   把文件按分片上传发成富媒体消息。为什么用标记而不是工具：工具的注册面在 host 组合里，
  *   而这条路径只需要回复文本，标记不引入任何新的挂载点，也不受「老会话补不上新工具」影响。
  */
@@ -61,6 +61,7 @@ import {
   splitReplySegments,
   STREAM_MIN_CHARS,
 } from './reply-stream.js'
+import { normalizeRelativeSubpath } from './paths.js'
 
 /** 配对码字母表（去掉了 0/O/1/I）。 */
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -118,7 +119,7 @@ const MEDIA_MARKER = /^\s*\[\[\s*(?:img|image|图片)\s*[:：]\s*(.+?)\s*\]\]\s*
 const MAX_MEDIA_PER_REPLY = 5
 
 /**
- * 分段发送时一段增量至少多少字才值得发一条新消息（r31）。
+ * 分段发送时一段增量至少多少字才值得发一条新消息。
  *
  * 太短的片段（「好的，让我」）发出去是噪音，所以攒够字数再说；快速回合根本不会触发这里。
  */
@@ -206,20 +207,29 @@ export class QqBridge {
     this.llbotLastSelfId = null
     this.llbotTokenConfigured = false
     this.llbotSettings = normalizeOneBotSettings(config.onebot ?? config.llbot, config.onebot ?? config.llbot)
-    this.llbotSettingsPath = join(config.dshHome, 'qq-bridge', 'onebot-settings.json')
-    this.legacyLlbotSettingsPath = join(config.dshHome, 'qq-bridge', 'llbot-settings.json')
+    const dataRoot = typeof config.dataRoot === 'string' && config.dataRoot.trim().length > 0
+      ? config.dataRoot.trim()
+      : join(config.dshHome, 'qq-bridge')
+    this.llbotSettingsPath = typeof config.settingsFile === 'string' && config.settingsFile.trim().length > 0
+      ? config.settingsFile.trim()
+      : join(dataRoot, 'onebot-settings.json')
+    this.legacyLlbotSettingsPath = typeof config.legacySettingsFile === 'string' && config.legacySettingsFile.trim().length > 0
+      ? config.legacySettingsFile.trim()
+      : join(dataRoot, 'llbot-settings.json')
     this.lastLlbotContext = null
     this.lastWorkspaceHistory = null
     this.queues = new Map()
     this.latestReply = new Map()
     /**
-     * 正在跑的回合的「实时分段发送」状态（r31）：sessionId → { turnStart, messages, sentLen,
+     * 正在跑的回合的「实时分段发送」状态：sessionId → { turnStart, messages, sentLen,
      * firstSent, lastSentAt, sending, message }。回合一结束（正常 flush / 超时 / 抛错）就删掉，
      * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
      */
     this.streaming = new Map()
     this.state = { allow: [], pending: {}, chats: {}, generations: {}, turnCounts: {} }
-    this.statePath = join(config.dshHome, 'qq-bridge', 'state.json')
+    this.statePath = typeof config.stateFile === 'string' && config.stateFile.trim().length > 0
+      ? config.stateFile.trim()
+      : join(dataRoot, 'state.json')
     this.lastError = null
     this.lastTurn = null
     this.credentialsInfo = null
@@ -392,7 +402,7 @@ export class QqBridge {
   }
 
   /**
-   * 新消息入队时上一轮还在跑（r31）：如果这个聊天的会话此刻确有回合在进行
+ * 新消息入队时上一轮还在跑：如果这个聊天的会话此刻确有回合在进行
    * （`this.streaming` 里有记录——runTurnOnce 一投递就建、一结束就清），用
    * `sessionController.cancel` 把它打断，长回合不再挡住用户的下一句话。
    *
@@ -641,6 +651,14 @@ export class QqBridge {
    */
   async ensureWorkspaceDir(dir, key) {
     const sharedDir = this.sharedWorkspaceDir()
+    let historyDir = 'chat-history/onebot'
+    try {
+      historyDir = normalizeRelativeSubpath(this.config.chatHistoryDir, { field: 'chatHistoryDir', defaultValue: 'chat-history/onebot' })
+    } catch { /* readConfig reports invalid paths; direct bridge callers fall back safely */ }
+    const historyParts = historyDir.split('/')
+    const historyReadmePath = historyParts.length > 1 && historyParts[0] === 'chat-history'
+      ? join(dir, 'chat-history', 'README.md')
+      : join(dir, '.qq-bridge', 'chat-history-README.md')
     if (sharedDir !== null) {
       try {
         await mkdir(sharedDir, { recursive: true })
@@ -686,7 +704,7 @@ export class QqBridge {
         if (await exists(agentsPath)) existingAgents = await readFile(agentsPath, 'utf8')
         if (!existingAgents.includes('会话、聊天记录与工作区（qq-bridge 自动生成）')) {
           const llbotGroupId = this.llbot?.groupForOfficialChat?.(key) ?? null
-          const note = workspaceAgentsNote(key, dir, llbotGroupId, sharedDir)
+          const note = workspaceAgentsNote(key, dir, llbotGroupId, sharedDir, historyDir)
           await writeFile(agentsPath, existingAgents.trim().length > 0 ? `${existingAgents.trimEnd()}\n${note}` : `# AGENTS\n${note}`, 'utf8')
         }
         await mkdir(join(dir, '.qq-bridge'), { recursive: true })
@@ -700,11 +718,10 @@ export class QqBridge {
       try { agents = await readFile(agentsPath, 'utf8') } catch { /* generated below */ }
       const genMarker = '## 会话、聊天记录与工作区（qq-bridge 自动生成）'
       const baseAgents = agents.includes(genMarker) ? agents.slice(0, agents.indexOf(genMarker)).trimEnd() : agents.trim()
-      const refreshedAgents = (baseAgents.length > 0 ? `${baseAgents}\n` : '# AGENTS\n') + workspaceAgentsNote(key, dir, llbotGroupId, sharedDir)
+      const refreshedAgents = (baseAgents.length > 0 ? `${baseAgents}\n` : '# AGENTS\n') + workspaceAgentsNote(key, dir, llbotGroupId, sharedDir, historyDir)
       if (refreshedAgents !== agents) await writeFile(agentsPath, refreshedAgents, 'utf8')
-      await mkdir(join(dir, 'chat-history', 'onebot'), { recursive: true })
-      const historyReadme = chatHistoryReadme(key, llbotGroupId)
-      const historyReadmePath = join(dir, 'chat-history', 'README.md')
+      await mkdir(join(dir, ...historyParts), { recursive: true })
+      const historyReadme = chatHistoryReadme(key, llbotGroupId, historyDir)
       let existingHistoryReadme = ''
       try { existingHistoryReadme = await readFile(historyReadmePath, 'utf8') } catch { /* generated below */ }
       if (existingHistoryReadme !== historyReadme) await writeFile(historyReadmePath, historyReadme, 'utf8')
@@ -1225,7 +1242,7 @@ export class QqBridge {
       const outgoing = notices.length === 0 || typeof turn.reply !== 'string'
         ? turn.reply
         : `${notices.join('\n')}\n\n${turn.reply}`
-      // 出站媒体标记（r30）：先把标记从正文里剥出来再投递。顺序刻意是「正文先发、图后发」——
+    // 出站媒体标记：先把标记从正文里剥出来再投递。顺序刻意是「正文先发、图后发」——
       // 正文是这个回合的主交付物，不该被上传耗时拖住（群里的被动回复窗口只有 5 分钟）。
       const marked = extractMediaMarkers(outgoing)
       const replyText = marked.text
@@ -1264,7 +1281,7 @@ export class QqBridge {
         // skipped=非图片或格式不支持、failed=下载或持久化失败。全 0 而用户说发了图
         // ⇒ 问题在 QQ 那侧（没下发 attachments），不在桥里。
         attachments: turn.attachments ?? null,
-        // 出站媒体的结果（r30）：requested=模型点了几个、sent=真发到聊天里的、failed=失败的、
+    // 出站媒体的结果：requested=模型点了几个、sent=真发到聊天里的、failed=失败的、
         // errors=失败原因（设置页可见）。这一轮没写标记就是 null。
         media: null,
       }
@@ -1638,6 +1655,12 @@ export class QqBridge {
       accessToken: token,
       report: this.report,
       selfId: this.llbotLastSelfId,
+      archiveDir: this.config.archiveDir,
+      legacyArchiveDir: this.config.legacyArchiveDir,
+      mediaDir: this.config.mediaDir,
+      archiveDirExplicit: this.config.pathConfig?.explicit?.archiveDir === true,
+      mediaDirExplicit: this.config.pathConfig?.explicit?.mediaDir === true,
+      chatHistoryDir: this.config.chatHistoryDir,
     })
     this.llbot = service
     const started = await service.start(this.config.dshHome)
@@ -1951,6 +1974,23 @@ export class QqBridge {
         name: this.workspaceName,
         attached: this.attached.size,
         skipped: this.attachFailed.size,
+      },
+      paths: {
+        instanceConfigFile: this.config.instanceConfigFile ?? this.config.pathConfig?.instanceConfigFile ?? null,
+        dshHome: this.config.dshHome,
+        instanceRoot: this.config.instanceRoot,
+        dataRoot: this.config.dataRoot,
+        settingsFile: this.config.settingsFile,
+        legacySettingsFile: this.config.legacySettingsFile,
+        stateFile: this.config.stateFile,
+        archiveDir: this.config.archiveDir,
+        legacyArchiveDir: this.config.legacyArchiveDir,
+        mediaDir: this.config.mediaDir,
+        chatHistoryDir: this.config.chatHistoryDir,
+        workspacePath: this.config.workspacePath,
+        workspaceRoot: this.config.workspaceRoot,
+        workspaceTemplateDir: this.config.workspaceTemplateDir,
+        sharedWorkspacePath: this.sharedWorkspaceDir(),
       },
       attachments: { enabled: this.config.attachments, maxImageBytes: this.config.maxImageBytes },
       // markdown 的两个事实分开报：配置里开没开、以及是否已经被平台拒过而降级成纯文本。

@@ -2,19 +2,74 @@
 # Deploy the TS-built DSH plugin from this repository to the local plugin directory.
 # CD is pull-based: CI (GitHub Actions) only verifies; production needs an explicit deploy.
 # Usage: bash scripts/deploy-plugin.sh
-# Env: PULL=1 (git pull --ff-only first), RUN_TESTS=0, RESTART=0, PLUGIN_DIR=..., PACKAGE_NAME=..., DSH_SERVICE=..., BACKUP_DIR=...
+# Configuration: values come from an explicit environment or an external deploy.env file.
+#   - DEPLOY_ENV=/path/to/deploy.env selects the file. If unset, the script checks
+#     $DSH_HOME/qq-bridge/deploy.env (DSH_HOME defaults to ~/.dsh) and then $REPO_DIR/deploy.env.
+#   - Explicit environment variables override values from deploy.env.
+#   - Required: PLUGIN_DIR. Supported keys: REPO_DIR, PLUGIN_DIR, PACKAGE_NAME, DSH_HOME,
+#     DSH_SERVICE, BACKUP_DIR, STAGE_ROOT, RUN_TESTS, RESTART, PULL.
+#   - The repository only ships deploy.env.example (placeholders); never commit real server config.
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLUGIN_DIR="${PLUGIN_DIR:-/opt/dsh/plugins/dsh-qq-bridge}"
+SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Remember explicitly exported configuration before sourcing deploy.env so env always wins.
+declare -A __PRE_ENV=()
+for __key in DEPLOY_ENV REPO_DIR PLUGIN_DIR PACKAGE_NAME DSH_HOME DSH_SERVICE BACKUP_DIR STAGE_ROOT RUN_TESTS RESTART PULL; do
+  if [[ -v $__key ]]; then __PRE_ENV[$__key]="${!__key}"; fi
+done
+
+# Resolve the deploy config path using only the pre-source environment.
+__CONFIG_DIR="${DSH_HOME:-$HOME/.dsh}/qq-bridge"
+__CONFIG_FILE=""
+if [ -n "${DEPLOY_ENV:-}" ]; then
+  __CONFIG_FILE="$DEPLOY_ENV"
+elif [ -f "$__CONFIG_DIR/deploy.env" ]; then
+  __CONFIG_FILE="$__CONFIG_DIR/deploy.env"
+elif [ -f "$SCRIPT_REPO_DIR/deploy.env" ]; then
+  __CONFIG_FILE="$SCRIPT_REPO_DIR/deploy.env"
+fi
+if [ -n "$__CONFIG_FILE" ]; then
+  if [ ! -f "$__CONFIG_FILE" ]; then
+    echo "[deploy] deploy env file not found: $__CONFIG_FILE" >&2
+    exit 2
+  fi
+  set -a
+  # shellcheck disable=SC1090
+  . "$__CONFIG_FILE"
+  set +a
+  echo "[deploy] loaded config: $__CONFIG_FILE"
+fi
+for __key in "${!__PRE_ENV[@]}"; do
+  export "$__key=${__PRE_ENV[$__key]}"
+done
+unset __key __CONFIG_FILE __CONFIG_DIR
+
+REPO_DIR="${REPO_DIR:-$SCRIPT_REPO_DIR}"
+if [ ! -d "$REPO_DIR" ]; then
+  echo "[deploy] repo dir not found: $REPO_DIR" >&2
+  exit 2
+fi
+REPO_DIR="$(cd "$REPO_DIR" && pwd)"
 PACKAGE_NAME="${PACKAGE_NAME:-@local/dsh-qq-bridge}"
 DSH_SERVICE="${DSH_SERVICE:-dsh-qq}"
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/dsh-backups}"
 RUN_TESTS="${RUN_TESTS:-1}"
 RESTART="${RESTART:-1}"
-TS="$(date +%Y%m%d-%H%M%S)"
-STAGE="/opt/qq-bridge-stage-$TS"
-OLD="${PLUGIN_DIR}.pre-$TS"
+if [ -z "${PLUGIN_DIR:-}" ]; then
+  echo "[deploy] PLUGIN_DIR is required: set it in deploy.env or the environment (see deploy.env.example)" >&2
+  exit 2
+fi
+if [[ "$PLUGIN_DIR" != /* ]]; then
+  echo "[deploy] PLUGIN_DIR must be an absolute path: $PLUGIN_DIR" >&2
+  exit 2
+fi
+STAGE_ROOT="${STAGE_ROOT:-$(dirname "$PLUGIN_DIR")}"
+TS="$(date +%Y%m%d-%H%M%S)-$$"
+STAGE_ROOT="${STAGE_ROOT%/}"
+STAGE="$STAGE_ROOT/qq-bridge-stage-$TS"
+OLD="${PLUGIN_DIR%/}.pre-$TS"
 SWAPPED=0
 
 cleanup() { if [ "$SWAPPED" = "0" ]; then rm -rf "$STAGE" 2>/dev/null || true; fi; }
@@ -30,7 +85,7 @@ fi
 [ -f dist/plugin/index.js ] || { echo "[deploy] dist/plugin/index.js missing; run npm test/build first" >&2; exit 1; }
 [ -d "$PLUGIN_DIR" ] || { echo "[deploy] plugin dir not found: $PLUGIN_DIR" >&2; exit 1; }
 
-mkdir -p "$STAGE" "$BACKUP_DIR"
+mkdir -p "$STAGE" "$BACKUP_DIR" "$STAGE_ROOT"
 tar -C "$REPO_DIR" --exclude=.git --exclude=node_modules --exclude=src --exclude=tests --exclude=.github --exclude=scripts --exclude=AGENTS.md -cf - dist cordis.patch.yml icon.svg locale package.json README.md README.zh.md | tar -C "$STAGE" -xf -
 python3 - "$STAGE/package.json" "$PACKAGE_NAME" <<'PY'
 import json, sys
