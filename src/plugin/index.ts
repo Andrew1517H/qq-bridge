@@ -160,7 +160,9 @@ export const Config = schema.object({
   pairingRateLimitMs: schema.number().default(600_000)
     .description('同一个发送者重复索要配对码的最小间隔（毫秒），用来防刷。'),
   replyTimeoutMs: schema.number().default(DEFAULT_REPLY_TIMEOUT_MS)
-    .description('等一轮回合结束的上限（毫秒）；超时按当前已收到的内容投递。默认 10 分钟——分段发送的长回合也能等完，QQ 被动回复窗口 5 分钟由桥接的分段补发兜底。'),
+    .description('等一轮回合结束的上限（毫秒）；超时按当前已收到的内容投递。默认 10 分钟——长回合的 QQ 被动回复窗口 5 分钟由接收端 @ 续租兜底（replyLeaseRenewalMs）。'),
+  replyLeaseRenewalMs: schema.number().default(240_000)
+    .description('官方群回合进行中，每隔多久由 OneBot 接收端账号补发一条固定格式 @ 官方机器人的续租消息，换取新的被动回复 msg_id；需要该群已映射并授权、officialBotIds 配了数字 QQ 号且 OneBot 服务在运行。默认 4 分钟，0 = 关闭。'),
   stream: schema.object({
     enabled: schema.boolean().default(true)
       .description('把模型的实时吐字按分段补发成多条 QQ 消息：长回合（跑满 firstDelayMs 的）不再是「黑着屏等到底」——第一条片段在跑满 firstDelayMs 后发出，之后每隔 minIntervalMs 补发一段，回合结束再补收尾。快速回合不受影响，行为与关闭时一致。'),
@@ -373,6 +375,10 @@ export function readConfig(raw, options = {}) {
     pairingTtlMs: positive(seeded.pairingTtlMs, fallback.pairingTtlMs),
     pairingRateLimitMs: positive(seeded.pairingRateLimitMs, fallback.pairingRateLimitMs),
     replyTimeoutMs: positive(seeded.replyTimeoutMs, fallback.replyTimeoutMs),
+    replyLeaseRenewalMs: (() => {
+      const n = Number(seeded.replyLeaseRenewalMs)
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 240_000
+    })(),
     // 分段发送：开关 + 两个节奏阈值，坏值用本地 positive() 兜回 schema 默认。
     stream: (() => {
       const raw = seeded.stream !== null && typeof seeded.stream === 'object' ? seeded.stream : {}

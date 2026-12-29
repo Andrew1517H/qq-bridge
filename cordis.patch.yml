@@ -60,10 +60,11 @@
       #   maxImageBytes: 8388608      # 单张图片下载上限
       #   images: true                # 允许 [[img: 相对路径]] 把工作区里的文件发到 QQ
       #   maxMediaBytes: 20971520     # 出站单个文件的上限；超过就不上传
-      #   replyTimeoutMs: 600000      # 等一轮回复的上限（默认 10 分钟；QQ 被动回复窗口 5 分钟由分段补发兜底）
+      #   replyTimeoutMs: 600000      # 等一轮回复的上限（默认 10 分钟；长回合被动回复窗口由接收端续租兜底）
+#   replyLeaseRenewalMs: 240000 # 官方群回合进行中每隔多久由接收端补 @ 续租被动回复窗口；0 关闭（默认 4 分钟）
       #   stream: { enabled: true, firstDelayMs: 15000, minIntervalMs: 8000 }  # 安全分段：仅单 attempt、无工具调用、已确认的最终长回复在跑满 firstDelayMs 后按严格衔接片段逐条发送；不发送未确认草稿、不拼接 attempt
       #   interruptOnInbound: true    # 上一轮还在跑时，新消息先 cancel 旧回合再排队
-      #   # OneBot 群归档（默认只收不发；不触发 DSH）：官方群被 @ 时每条归档独立注入为只读上下文，当前请求才是唯一 user 消息。仅显式开启关键词唤醒时，接收端代发一条固定 @ 唤醒消息。
+      #   # OneBot 群归档（默认只收不发；不触发 DSH）：官方群被 @ 时每条归档独立注入为只读上下文，当前请求才是唯一 user 消息。显式开启关键词唤醒或官方群回合进行中补 @ 续租时，接收端才代发固定格式的 @ 消息。
       #   onebot:                    # 旧键 llbot 仍兼容；两键指向同一归一化对象
       #     enabled: false
       #     apiBase: http://127.0.0.1:3000

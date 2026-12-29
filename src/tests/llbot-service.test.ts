@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { normalizeLlbotSettings, normalizeGroupMap, detectMessageTypes, shouldArchiveLlbotMessage, resolveLlbotGroupId, composeOfficialPrompt, LlbotService, DEFAULT_LLBOT_SETTINGS } from '../plugin/llbot-service.js'
+import { normalizeLlbotSettings, normalizeGroupMap, detectMessageTypes, shouldArchiveLlbotMessage, resolveLlbotGroupId, composeOfficialPrompt, LlbotService, DEFAULT_LLBOT_SETTINGS, REPLY_LEASE_RENEWAL_TEXT } from '../plugin/llbot-service.js'
 import { MessageArchive } from '../core/archive.js'
 import { QqBridge } from '../plugin/bridge.js'
 import { LlbotAdapter } from '../adapters/llbot/adapter.js'
@@ -125,6 +125,47 @@ test('keyword relay skips disabled settings and records bounded send failures', 
   const noTargetResult = await noTarget.maybeRelayKeyword(message)
   assert.equal(noTargetResult.reason, 'send-failed')
   assert.match(noTarget.snapshot().lastRelayError, /officialBotIds/u)
+})
+
+test('reply lease renewal posts a fixed @ only for running, mapped, authorized groups with a numeric target', async () => {
+  const settings = baseSettings({
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 0 },
+  })
+  const calls = []
+  const svc = new LlbotService({ settings, accessToken: 'tok' })
+  svc.adapter = {
+    client: {
+      call: async (action, params) => {
+        calls.push({ action, params })
+        return { message_id: 9 }
+      },
+    },
+  }
+  svc.canRelayGroup = () => true
+  assert.equal(svc.canSendReplyLeaseRenewal('openid-a'), false)
+  assert.equal((await svc.sendReplyLeaseRenewal('openid-a')).ok, false)
+  svc.running = true
+  assert.equal(svc.canSendReplyLeaseRenewal('openid-a'), true)
+  assert.equal(svc.canSendReplyLeaseRenewal('openid-unmapped'), false)
+  svc.canRelayGroup = () => false
+  assert.equal(svc.canSendReplyLeaseRenewal('openid-a'), false)
+  assert.equal((await svc.sendReplyLeaseRenewal('openid-a')).ok, false)
+  svc.canRelayGroup = () => true
+  const sent = await svc.sendReplyLeaseRenewal('openid-a')
+  assert.deepEqual(sent, { ok: true, messageId: 9 })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].action, 'send_group_msg')
+  assert.equal(calls[0].params.group_id, 123)
+  assert.deepEqual(calls[0].params.message[0], { type: 'at', data: { qq: '90001' } })
+  assert.equal(calls[0].params.message[1].data.text, ' ' + REPLY_LEASE_RENEWAL_TEXT)
+  const noTarget = new LlbotService({ settings: baseSettings({ groupMap: { 'openid-a': '123' }, officialBotIds: [] }), accessToken: 'tok' })
+  noTarget.running = true
+  noTarget.adapter = { client: { call: async () => { throw new Error('must not send without a numeric target') } } }
+  noTarget.canRelayGroup = () => true
+  assert.equal(noTarget.canSendReplyLeaseRenewal('openid-a'), false)
+  assert.equal((await noTarget.sendReplyLeaseRenewal('openid-a')).ok, false)
 })
 
 test('keyword relay supports optional regex patterns and ignores invalid ones', async () => {
