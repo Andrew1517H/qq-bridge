@@ -52,7 +52,7 @@ test('built client is a classic script that registers the settings section and h
     return {}
   })
   let strings: any = null
-  let registered: any = null
+  const registered: any[] = []
   const ctx = {
     effect: (fn: any) => fn(),
     locale: {
@@ -61,7 +61,7 @@ test('built client is a classic script that registers the settings section and h
     },
     slots: {
       inject: (_name: string, fn: any) => fn(),
-      register: (spec: any) => { registered = spec; return () => {} },
+      register: (spec: any) => { registered.push(spec); return () => {} },
     },
   }
   plugin.apply(ctx)
@@ -71,8 +71,10 @@ test('built client is a classic script that registers the settings section and h
   assert.equal(legacyBrand in strings.zh, false)
   assert.equal(JSON.stringify(strings).includes(legacyBrand), false)
   assert.ok(JSON.stringify(strings.zh).includes('OneBot 群归档'))
-  assert.equal(registered?.name, 'settings.section')
-  assert.equal(registered?.id, 'qq-bridge')
+  const settings = registered.find((spec) => spec.name === 'settings.section')
+  assert.equal(settings?.id, 'qq-bridge')
+  const historyAction = registered.find((spec) => spec.name === 'conversation.session.header.actions')
+  assert.equal(historyAction?.id, 'qq-history')
 
   for (const locale of ['locale/en.json', 'locale/zh.json']) {
     const parsed = JSON.parse(read(locale))

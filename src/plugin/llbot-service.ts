@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LlbotAdapter } from '../adapters/llbot/adapter.js'
 import { classifyMessageOrigin, stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
+import { MessageArchive } from '../core/archive.js'
 import { materializeArchiveMessageAttachments } from '../core/attachments.js'
 import { renderArchiveMarkdown, renderCompactArchiveEntry } from '../core/context.js'
 import { detectContentTypes, stitchSegments } from '../core/segments.js'
@@ -336,6 +337,9 @@ export class OneBotArchiveService {
     this.archiveDirExplicit = options.archiveDirExplicit === true
     this.mediaDirExplicit = options.mediaDirExplicit === true
     this.chatHistoryDir = normalizeRelativeSubpath(options.chatHistoryDir, { field: 'chatHistoryDir', defaultValue: 'chat-history/onebot' })
+    this.dshHome = typeof options.dshHome === 'string' ? options.dshHome.trim() : ''
+    // Opened only when the receive service is stopped but its archive database already exists.
+    this.passiveArchive = null
     this.discoveredGroups = new Map()
     this.knownGroups = []
     this.groupCachePath = ''
@@ -377,7 +381,8 @@ export class OneBotArchiveService {
     if (this.running) return { ok: false, error: 'OneBot 群归档已在运行' }
     if (this.settings.groups.length === 0) return { ok: false, error: '未允许任何群：请在 OneBot 群归档设置里填写要归档的群号，或填 * 允许全部群' }
     if (!this.accessToken) return { ok: false, error: `缺少 OneBot 群归档 access token（凭据名 ${this.settings.accessTokenRef}）` }
-    const dataDir = this.resolveDataDir(dshHome)
+    if (typeof dshHome === 'string' && dshHome.trim().length > 0) this.dshHome = dshHome.trim()
+    const dataDir = this.resolveDataDir(this.dshHome)
     const mediaDir = this.resolveMediaDir(dshHome, dataDir)
     this.groupCachePath = join(dataDir, 'groups.json')
     this.loadGroupCache()
@@ -631,6 +636,50 @@ export class OneBotArchiveService {
   }
 
   /**
+   * Structured read-only archive page for the DSH history float. The chat key always comes
+   * from the Host workspace mapping; no group id is accepted from the caller. Even when the
+   * receive service is stopped, an existing archive database can still be queried.
+   */
+  historyPageForOfficialChat(officialChatId, request = {}) {
+    const groupId = resolveOneBotGroupId(this.settings.groupMap, officialChatId)
+    if (groupId === null) return { ok: false, error: 'no-mapping', groupId: null }
+    const archive = this.openHistoryArchive()
+    if (archive === null) return { ok: false, error: 'archive-unavailable', groupId }
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(request.limit ?? 40) || 40)))
+    const query = typeof request.query === 'string' ? request.query.trim().slice(0, 100) : ''
+    const beforeMessageId = typeof request.beforeMessageId === 'string' && request.beforeMessageId.trim().length > 0
+      ? request.beforeMessageId.trim()
+      : undefined
+    const origins = Array.isArray(request.origins) && request.origins.length > 0
+      ? request.origins
+      : ['member', 'self', 'official-bot']
+    try {
+      const page = archive.getPage(groupId, { limit, query: query || undefined, beforeMessageId, origins })
+      return { ok: true, groupId, page }
+    } catch (error) {
+      this.report('读取 OneBot 群归档历史失败', error)
+      return { ok: false, error: 'query-failed', groupId }
+    }
+  }
+
+  /** Reuse the running adapter's archive, or open the existing database directly for read-only UI queries. */
+  openHistoryArchive() {
+    if (this.adapter?.archive) return this.adapter.archive
+    if (this.passiveArchive) return this.passiveArchive
+    const dataDir = this.resolveDataDir(this.dshHome)
+    if (!dataDir) return null
+    const dbPath = join(dataDir, 'messages.sqlite')
+    if (!existsSync(dbPath)) return null
+    try {
+      this.passiveArchive = new MessageArchive(dbPath)
+      return this.passiveArchive
+    } catch (error) {
+      this.report('打开 OneBot 群归档历史数据库失败', error)
+      return null
+    }
+  }
+
+  /**
    * Export a mapped OneBot group's recent archive into <workspace>/<chatHistoryDir>/group-<id>.md.
    * The file is labelled read-only; archive ingestion itself never writes elsewhere.
    * Returns null when there is no adapter/mapping or historyLimit is 0.
@@ -679,6 +728,8 @@ export class OneBotArchiveService {
     this.running = false
     try { this.adapter?.close() } catch { /* ignore */ }
     this.adapter = null
+    try { this.passiveArchive?.close() } catch { /* ignore */ }
+    this.passiveArchive = null
   }
 }
 /** Legacy alias for {@link OneBotArchiveService}. */

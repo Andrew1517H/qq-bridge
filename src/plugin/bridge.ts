@@ -670,6 +670,126 @@ export class QqBridge {
     return deriveWorkspaceDir(this.config.workspaceRoot, key)
   }
 
+  /**
+   * QQ chats mapped to one DSH workspace directory (the history float's scope).
+   * Only returns the chats whose current or expected workspace is this directory.
+   */
+  historyChatsForWorkspace(cwd) {
+    const raw = typeof cwd === 'string' ? cwd.trim() : ''
+    if (raw.length === 0) return []
+    let dir = ''
+    try { dir = resolve(raw) } catch { return [] }
+    const groupNames = new Map()
+    try {
+      for (const group of this.llbot?.groupList?.() ?? []) {
+        if (group?.groupId) groupNames.set(String(group.groupId), String(group.name ?? ''))
+      }
+    } catch { /* group names are optional display labels */ }
+    const out = []
+    for (const [key, entry] of Object.entries(this.state.chats ?? {})) {
+      const actual = typeof entry?.workspace === 'string' && entry.workspace.trim().length > 0 ? resolve(entry.workspace) : ''
+      const expected = resolve(this.chatWorkspaceDir(key))
+      if (actual !== dir && expected !== dir) continue
+      const parsed = key.split(':')
+      const kind = parsed[0]
+      const openid = parsed.slice(1).join(':')
+      const mappedGroupId = this.llbotSettings?.groupMap?.[openid] ?? null
+      const groupName = mappedGroupId === null ? '' : (groupNames.get(String(mappedGroupId)) ?? '')
+      out.push({
+        id: key,
+        title: kind === 'group' ? (groupName || 'QQ 群聊') : 'QQ 私聊',
+        mapped: mappedGroupId !== null,
+      })
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id))
+    return out
+  }
+
+  /**
+   * Structured, workspace-scoped history page for the DSH history float.
+   * The caller never supplies a group id: the group comes from the workspace's QQ chat mapping.
+   */
+  historyForWorkspace(input = {}) {
+    const cwd = typeof input?.cwd === 'string' ? input.cwd.trim() : ''
+    const chats = this.historyChatsForWorkspace(cwd)
+    if (chats.length === 0) return { ok: false, status: 404, error: '当前工作区没有对应的 QQ 聊天' }
+    const requested = typeof input?.chatKey === 'string' ? input.chatKey.trim() : ''
+    let chat = null
+    if (requested.length > 0) chat = chats.find((item) => item.id === requested) ?? null
+    else if (chats.length === 1) chat = chats[0]
+    if (chat === null) {
+      return requested.length > 0
+        ? { ok: false, status: 403, error: '不能查看其他群或其他工作区的聊天记录' }
+        : { ok: false, status: 400, error: '该工作区有多个 QQ 聊天，请指定 chatKey' }
+    }
+    if (chat.mapped !== true) {
+      return { ok: true, chat, archive: false, reason: 'no-mapping', messages: [], total: 0, hasMore: false, nextBefore: null }
+    }
+    const request = {
+      limit: input.limit,
+      query: input.query,
+      beforeMessageId: input.beforeMessageId,
+      origins: ['member', 'self', 'official-bot'],
+    }
+    let service = this.llbot
+    let ephemeral = null
+    if (service === null || service === undefined) {
+      ephemeral = new OneBotArchiveService({
+        settings: this.llbotSettings,
+        report: this.report,
+        archiveDir: this.config.archiveDir,
+        legacyArchiveDir: this.config.legacyArchiveDir,
+        mediaDir: this.config.mediaDir,
+        archiveDirExplicit: this.config.pathConfig?.explicit?.archiveDir === true,
+        mediaDirExplicit: this.config.pathConfig?.explicit?.mediaDir === true,
+        chatHistoryDir: this.config.chatHistoryDir,
+        dshHome: this.config.dshHome,
+      })
+      service = ephemeral
+    }
+    try {
+      if (typeof service.historyPageForOfficialChat !== 'function') {
+        return { ok: true, chat, archive: false, reason: 'archive-unavailable', messages: [], total: 0, hasMore: false, nextBefore: null }
+      }
+      const result = service.historyPageForOfficialChat(chat.id, request)
+      if (result.ok !== true) {
+        return { ok: true, chat, archive: false, reason: result.error || 'archive-unavailable', messages: [], total: 0, hasMore: false, nextBefore: null }
+      }
+      const page = result.page
+      const messages = (page.messages ?? []).map((message) => ({
+        id: message.messageId,
+        sender: message.senderName ?? '',
+        time: message.timestamp,
+        text: message.text ?? '',
+        origin: message.origin ?? 'member',
+        reply: message.replySnapshot
+          ? { sender: message.replySnapshot.senderName ?? '', text: message.replySnapshot.text ?? '' }
+          : null,
+        media: (message.media ?? []).map((media) => ({
+          kind: media.kind,
+          fileName: media.fileName ?? null,
+          status: media.status,
+        })),
+      }))
+      return {
+        ok: true,
+        chat,
+        archive: true,
+        messages,
+        total: Number(page.total ?? messages.length),
+        hasMore: page.hasMore === true,
+        nextBefore: page.nextBefore ?? null,
+      }
+    } catch (error) {
+      this.report('读取工作区 QQ 聊天记录失败', error)
+      return { ok: true, chat, archive: false, reason: 'query-failed', messages: [], total: 0, hasMore: false, nextBefore: null }
+    } finally {
+      if (ephemeral !== null) {
+        try { ephemeral.stop() } catch { /* ignore */ }
+      }
+    }
+  }
+
   /** Validated shared workspace path (null when unset/unsafe); never overlaps a private workspace root. */
   sharedWorkspaceDir() {
     const configured = typeof this.config.sharedWorkspacePath === 'string' ? this.config.sharedWorkspacePath.trim() : ''
@@ -1959,6 +2079,7 @@ export class QqBridge {
       archiveDirExplicit: this.config.pathConfig?.explicit?.archiveDir === true,
       mediaDirExplicit: this.config.pathConfig?.explicit?.mediaDir === true,
       chatHistoryDir: this.config.chatHistoryDir,
+      dshHome: this.config.dshHome,
     })
     this.llbot = service
     const started = await service.start(this.config.dshHome)

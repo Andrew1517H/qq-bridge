@@ -575,6 +575,22 @@ export async function apply(ctx, rawConfig) {
   const handleBridgeApi = async (request) => {
     try {
       if (request.method === 'GET') {
+        const url = new URL(request.url ?? BRIDGE_API_PATH, 'http://localhost')
+        const view = url.searchParams.get('view')
+        if (view === 'chats') {
+          return json({ chats: bridge.historyChatsForWorkspace(url.searchParams.get('cwd') ?? '') })
+        }
+        if (view === 'history') {
+          const result = bridge.historyForWorkspace({
+            cwd: url.searchParams.get('cwd') ?? '',
+            chatKey: url.searchParams.get('chatKey') ?? '',
+            query: url.searchParams.get('query') ?? '',
+            beforeMessageId: url.searchParams.get('beforeMessageId') ?? '',
+            limit: url.searchParams.get('limit') ?? undefined,
+          })
+          if (result.ok !== true) return json({ error: result.error }, result.status ?? 400)
+          return json(result)
+        }
         await bridge.refreshCredentialsInfo()
         return json({ status: bridge.snapshot(), simulated: bridge.simulated })
       }

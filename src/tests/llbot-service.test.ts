@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { normalizeLlbotSettings, normalizeGroupMap, detectMessageTypes, shouldArchiveLlbotMessage, resolveLlbotGroupId, composeOfficialPrompt, LlbotService, DEFAULT_LLBOT_SETTINGS } from '../plugin/llbot-service.js'
@@ -164,6 +164,87 @@ test('OneBot discovers groups outside the archive allowlist and refreshes joined
   assert.equal(found.allowed, false)
   assert.equal(found.discovered, true)
   assert.ok(Array.isArray(svc.snapshot().groups))
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('workspace history is scoped to its mapped chat and paginates/searchable without leaking group ids or raw data', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-history-view-'))
+  const workspaceRoot = path.join(dir, 'workspaces')
+  const archiveDir = path.join(dir, 'archive')
+  const wsA = path.join(workspaceRoot, 'group-openid-a')
+  const wsB = path.join(workspaceRoot, 'group-openid-b')
+  const wsC2c = path.join(workspaceRoot, 'c2c-user-1')
+  mkdirSync(wsA, { recursive: true })
+  mkdirSync(wsB, { recursive: true })
+  mkdirSync(wsC2c, { recursive: true })
+  mkdirSync(path.join(dir, 'qq-bridge'), { recursive: true })
+  writeFileSync(path.join(dir, 'qq-bridge', 'state.json'), JSON.stringify({
+    chats: {
+      'group:openid-a': { sessionId: 's-a', workspace: wsA, createdAt: '2026-01-01' },
+      'group:openid-b': { sessionId: 's-b', workspace: wsB, createdAt: '2026-01-01' },
+      'c2c:user-1': { sessionId: 's-c2c', workspace: wsC2c, createdAt: '2026-01-01' },
+    },
+  }), 'utf8')
+  const archive = new MessageArchive(path.join(archiveDir, 'messages.sqlite'))
+  const msg = (groupId, id, userId, text, timestamp, origin = 'member') => ({ kind: 'group', groupId, messageId: id, seq: id, userId, senderName: `user-${userId}`, timestamp, segments: [{ type: 'text', text }], origin } as any)
+  archive.insertMessage(msg('123', 'm1', '42', 'hello cat', 1000))
+  archive.insertMessage(msg('123', 's1', '100', 'self note', 2000, 'self'))
+  archive.insertMessage(msg('123', 'o1', '200', 'official note', 3000, 'official-bot'))
+  archive.insertMessage(msg('456', 'x1', '42', 'other group secret', 4000))
+  archive.close()
+  const bridge = new QqBridge({ on: () => () => {}, get: () => undefined }, {
+    dshHome: dir, perChatWorkspace: true, workspaceRoot, workspacePath: workspaceRoot,
+    archiveDir, legacyArchiveDir: path.join(dir, 'legacy-archive'), mediaDir: path.join(archiveDir, 'media'),
+    chatHistoryDir: 'chat-history/onebot',
+    onebot: { enabled: false, groups: ['123', '456'], groupMap: { 'openid-a': '123', 'openid-b': '456' } },
+    permissions: { defaultTier: 'guest', tiers: {}, users: {} },
+  }, () => {})
+  await bridge.load()
+
+  const catalog = bridge.historyChatsForWorkspace(wsA)
+  assert.deepEqual(catalog.map((chat) => chat.id), ['group:openid-a'])
+  assert.equal(catalog[0].mapped, true)
+  assert.deepEqual(bridge.historyChatsForWorkspace(path.join(dir, 'unrelated')), [])
+
+  const crossGroup = bridge.historyForWorkspace({ cwd: wsA, chatKey: 'group:openid-b' })
+  assert.equal(crossGroup.ok, false)
+  assert.equal(crossGroup.status, 403)
+
+  const first = bridge.historyForWorkspace({ cwd: wsA, limit: 2 })
+  assert.equal(first.ok, true)
+  assert.equal(first.archive, true)
+  assert.deepEqual(first.messages.map((message) => message.id), ['o1', 's1'])
+  assert.equal(first.hasMore, true)
+  assert.equal(first.total, 3)
+  assert.match(first.nextBefore, /^s1$/u)
+  assert.equal(first.messages[0].origin, 'official-bot')
+  assert.equal('userId' in first.messages[0], false)
+  assert.equal('raw' in first.messages[0], false)
+  assert.equal(JSON.stringify(first).includes('other group secret'), false)
+
+  const second = bridge.historyForWorkspace({ cwd: wsA, limit: 2, beforeMessageId: first.nextBefore })
+  assert.equal(second.ok, true)
+  assert.deepEqual(second.messages.map((message) => message.id), ['m1'])
+  assert.equal(second.hasMore, false)
+
+  const searched = bridge.historyForWorkspace({ cwd: wsA, query: 'cat' })
+  assert.equal(searched.ok, true)
+  assert.deepEqual(searched.messages.map((message) => message.id), ['m1'])
+  assert.equal(searched.total, 1)
+  assert.equal(JSON.stringify(searched).includes('other group secret'), false)
+
+  const privateChat = bridge.historyForWorkspace({ cwd: wsC2c })
+  assert.equal(privateChat.ok, true)
+  assert.equal(privateChat.archive, false)
+  assert.equal(privateChat.reason, 'no-mapping')
+  assert.deepEqual(privateChat.messages, [])
+
+  // A shared workspace may hold multiple QQ chats; the UI must name one instead of guessing.
+  ;(bridge as any).state.chats['group:openid-b'].workspace = wsA
+  assert.deepEqual(bridge.historyChatsForWorkspace(wsA).map((chat) => chat.id), ['group:openid-a', 'group:openid-b'])
+  const ambiguous = bridge.historyForWorkspace({ cwd: wsA })
+  assert.equal(ambiguous.ok, false)
+  assert.equal(ambiguous.status, 400)
   rmSync(dir, { recursive: true, force: true })
 })
 
