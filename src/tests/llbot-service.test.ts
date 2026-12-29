@@ -26,10 +26,12 @@ test('normalizeLlbotSettings parses lists, message types, group map and rejects 
 
 test('normalizeLlbotSettings parses and clamps keyword relay settings', () => {
   const s = normalizeLlbotSettings({ keywordRelay: { enabled: true, keywords: '奶蛙, 帮忙 看看\n奶蛙', cooldownSeconds: 9999 } }, DEFAULT_LLBOT_SETTINGS)
-  assert.deepEqual(s.keywordRelay, { enabled: true, keywords: ['奶蛙', '帮忙 看看'], cooldownSeconds: 3600 })
-  assert.deepEqual(normalizeLlbotSettings({}, DEFAULT_LLBOT_SETTINGS).keywordRelay, { enabled: false, keywords: [], cooldownSeconds: 30 })
+  assert.deepEqual(s.keywordRelay, { enabled: true, matchMode: 'literal', keywords: ['奶蛙', '帮忙 看看'], cooldownSeconds: 3600 })
+  assert.deepEqual(normalizeLlbotSettings({}, DEFAULT_LLBOT_SETTINGS).keywordRelay, { enabled: false, matchMode: 'literal', keywords: [], cooldownSeconds: 30 })
   assert.equal(normalizeLlbotSettings({ keywordRelay: { enabled: 'yes', cooldownSeconds: -5 } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.enabled, false)
   assert.equal(normalizeLlbotSettings({ keywordRelay: { cooldownSeconds: -5 } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.cooldownSeconds, 30)
+  assert.equal(normalizeLlbotSettings({ keywordRelay: { matchMode: 'regex' } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.matchMode, 'regex')
+  assert.equal(normalizeLlbotSettings({ keywordRelay: { matchMode: 'unsupported' } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.matchMode, 'literal')
 })
 
 test('keyword relay sends one bounded @ wake per group only for matching mapped member messages', async () => {
@@ -121,6 +123,45 @@ test('keyword relay skips disabled settings and records bounded send failures', 
   const noTargetResult = await noTarget.maybeRelayKeyword(message)
   assert.equal(noTargetResult.reason, 'send-failed')
   assert.match(noTarget.snapshot().lastRelayError, /officialBotIds/u)
+})
+
+test('keyword relay supports optional regex patterns and ignores invalid ones', async () => {
+  const settings = baseSettings({
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, matchMode: 'regex', keywords: ['^在吗', '奶蛙|kimi'], cooldownSeconds: 0 },
+  })
+  const calls = []
+  const svc = new LlbotService({ settings, accessToken: 'tok' })
+  svc.adapter = {
+    client: {
+      call: async (action, params) => {
+        calls.push({ action, params })
+        return { message_id: 8 }
+      },
+    },
+  }
+  svc.canRelayGroup = () => true
+  const send = (text) => svc.maybeRelayKeyword(textMsg({ origin: 'member', text, segments: [{ type: 'text', text }] }))
+  assert.equal((await send('KIMI 在吗')).relayed, true)
+  assert.equal((await send('在吗？')).relayed, true)
+  assert.equal((await send('有人 @ 奶蛙')).relayed, true)
+  assert.equal((await send('无关消息')).reason, 'no-keyword')
+  assert.equal(calls.length, 3)
+
+  const invalid = new LlbotService({
+    settings: baseSettings({
+      groupMap: { 'openid-a': '123' },
+      officialBotIds: ['90001'],
+      keywordRelay: { enabled: true, matchMode: 'regex', keywords: ['[bad'], cooldownSeconds: 0 },
+    }),
+    accessToken: 'tok',
+  })
+  invalid.adapter = { client: { call: async () => { throw new Error('must not send with an invalid pattern') } } }
+  invalid.canRelayGroup = () => true
+  const invalidResult = await invalid.maybeRelayKeyword(textMsg({ origin: 'member', text: '在吗', segments: [{ type: 'text', text: '在吗' }] }))
+  assert.equal(invalidResult.relayed, false)
+  assert.equal(invalidResult.reason, 'invalid-patterns')
 })
 
 test('detectMessageTypes classifies segments', () => {
@@ -408,6 +449,14 @@ test('bridge one-click actions allow archive group and link official group to re
   }, undefined)
   assert.equal(saved.ok, true)
   assert.match(saved.warning, /未启用/u)
-  assert.deepEqual((saved as any).settings.keywordRelay, { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 30 })
+  assert.deepEqual((saved as any).settings.keywordRelay, { enabled: true, matchMode: 'literal', keywords: ['奶蛙'], cooldownSeconds: 30 })
+  const savedRegex = await bridge.setLlbotSettings({
+    ...bridge.onebotSettings,
+    enabled: false,
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, matchMode: 'regex', keywords: ['[bad'], cooldownSeconds: 30 },
+  }, undefined)
+  assert.equal(savedRegex.ok, true)
+  assert.match(savedRegex.warning, /正则表达式无效/u)
   rmSync(dir, { recursive: true, force: true })
 })

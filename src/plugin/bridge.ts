@@ -2211,6 +2211,12 @@ export class QqBridge {
     if (next.keywordRelay?.enabled === true) {
       if (!next.enabled) warnings.push('已开启关键词唤醒，但 OneBot 群归档未启用，无法接收消息')
       if (!Array.isArray(next.keywordRelay.keywords) || next.keywordRelay.keywords.length === 0) warnings.push('已开启关键词唤醒，但没有填写关键词')
+      if (next.keywordRelay.matchMode === 'regex') {
+        const invalidPatterns = (next.keywordRelay.keywords ?? []).filter((pattern) => {
+          try { new RegExp(pattern, 'iu'); return false } catch { return true }
+        })
+        if (invalidPatterns.length > 0) warnings.push(`关键词唤醒有 ${invalidPatterns.length} 条正则表达式无效，将不会命中`)
+      }
       if (!(next.officialBotIds ?? []).some((id) => /^\d+$/u.test(String(id)))) warnings.push('已开启关键词唤醒，但 officialBotIds 中缺少官方机器人数字 QQ 号')
       if (Object.keys(next.groupMap ?? {}).length === 0) warnings.push('已开启关键词唤醒，但没有群映射')
     }

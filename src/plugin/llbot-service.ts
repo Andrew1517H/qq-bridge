@@ -31,7 +31,7 @@ export const DEFAULT_ONEBOT_SETTINGS = {
   /** Drop trigger messages that consist only of these words (after removing @bot mentions). */
   triggerWords: [],
   /** Optional receiver-side keyword wake: send a bounded @ official-bot message via the receiver account. */
-  keywordRelay: { enabled: false, keywords: [], cooldownSeconds: 30 },
+  keywordRelay: { enabled: false, matchMode: 'literal', keywords: [], cooldownSeconds: 30 },
   /** Ignore the OneBot account's own messages / message_sent events (default true). */
   ignoreSelf: true,
   messageTypes: ['text', 'image', 'sticker', 'record', 'video', 'file', 'forward', 'other'],
@@ -135,6 +135,7 @@ export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS)
   const relayKeywords = uniqueStrings(
     asKeywordList(relay.keywords !== undefined ? relay.keywords : bRelay.keywords)
   )
+  const relayMode = relay.matchMode !== undefined ? relay.matchMode : bRelay.matchMode
   return {
     enabled: bool(src.enabled, base.enabled),
     apiBase: text(src.apiBase, base.apiBase || DEFAULT_ONEBOT_SETTINGS.apiBase),
@@ -149,6 +150,7 @@ export function normalizeOneBotSettings(raw, fallback = DEFAULT_ONEBOT_SETTINGS)
     triggerWords,
     keywordRelay: {
       enabled: bool(relay.enabled, bRelay.enabled),
+      matchMode: relayMode === 'regex' ? 'regex' : 'literal',
       keywords: relayKeywords,
       cooldownSeconds: nonNegative(relay.cooldownSeconds !== undefined ? relay.cooldownSeconds : bRelay.cooldownSeconds, 30, 3600),
     },
@@ -846,8 +848,18 @@ export class OneBotArchiveService {
       return { relayed: false, reason: 'group-not-allowed' }
     }
     const text = String(message.text ?? '')
-    const lower = text.toLowerCase()
-    if (!keywords.some((keyword) => lower.includes(keyword.toLowerCase()))) return { relayed: false, reason: 'no-keyword' }
+    if (relay.matchMode === 'regex') {
+      const matchers = keywords.map((pattern) => {
+        try { return new RegExp(pattern, 'iu') } catch { return null }
+      })
+      if (matchers.every((matcher) => matcher === null)) return { relayed: false, reason: 'invalid-patterns' }
+      // Bound regex work on long messages; the preview below still uses the full text.
+      const subject = text.slice(0, 4000)
+      if (!matchers.some((matcher) => matcher !== null && matcher.test(subject))) return { relayed: false, reason: 'no-keyword' }
+    } else {
+      const lower = text.toLowerCase()
+      if (!keywords.some((keyword) => lower.includes(keyword.toLowerCase()))) return { relayed: false, reason: 'no-keyword' }
+    }
     const now = Date.now()
     const cooldownMs = Math.max(0, Number(relay.cooldownSeconds ?? 30) || 0) * 1000
     const lastAt = Number(this.relayLastAt.get(groupId) ?? 0)
