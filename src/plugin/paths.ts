@@ -231,6 +231,14 @@ function deepMerge(base, override) {
   return out
 }
 
+/** True when a raw value is exactly the schema-visible built-in default template. */
+function isDefaultTemplateValue(field, value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (raw.length === 0) return false
+  if (field === 'chatHistoryDir') return raw === DEFAULT_CHAT_HISTORY_DIR
+  return typeof DEFAULT_PATH_TEMPLATES[field] === 'string' && raw === DEFAULT_PATH_TEMPLATES[field]
+}
+
 /** Normalize the legacy llbot key inside one config layer so layer merge follows onebot precedence. */
 function canonicalizeLayer(layer) {
   if (!isPlainObject(layer)) return {}
@@ -655,6 +663,12 @@ export function preparePathConfig(options = {}) {
   const configDir = loaded.dir
   const profile = canonicalizeLayer(rawProfile)
   const instance = canonicalizeLayer(loaded.config)
+  // DSH's schema hands the plugin a config object that already carries default templates.
+  // Do not mistake those injected defaults for user-provided path values: otherwise they hide
+  // the legacy onebot.dataDir alias and make archiveDir/mediaDir look explicitly configured.
+  for (const field of [...PATH_FIELDS, 'chatHistoryDir']) {
+    if (isDefaultTemplateValue(field, profile[field])) delete profile[field]
+  }
   const merged = deepMerge(profile, instance)
 
   // Environment path overrides are highest priority. Keep their values already expanded against cwd.
@@ -790,6 +804,12 @@ export function preparePathConfig(options = {}) {
   merged.chatHistoryDir = chatHistoryDir
   coerceStringLists(merged)
 
+  // Defaults that merely resolve to the canonical built-in path must keep their fallback
+  // semantics. Only a custom archiveDir/mediaDir is truly explicit for the archive service.
+  const defaultArchiveDir = join(joinedOr(resolved.dataRoot, dshHome, 'qq-bridge'), 'onebot')
+  if (explicit.archiveDir && resolved.archiveDir === defaultArchiveDir) explicit.archiveDir = false
+  if (explicit.mediaDir && resolved.mediaDir === join(resolved.archiveDir, 'media')) explicit.mediaDir = false
+
   validateSharedWorkspace(resolved.sharedWorkspacePath, resolved.workspaceRoot, dshHome)
 
   const paths: Record<string, string> = { ...resolved, dshHome, instanceRoot, chatHistoryDir }
@@ -801,4 +821,8 @@ export function preparePathConfig(options = {}) {
     sources,
   }
   return { config: merged, paths, meta }
+}
+
+function joinedOr(value, fallback, subpath) {
+  return typeof value === 'string' && value.trim().length > 0 ? value : join(fallback, subpath)
 }

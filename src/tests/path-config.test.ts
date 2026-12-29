@@ -9,6 +9,7 @@ import {
   preparePathConfig,
   loadInstanceConfig,
   PathConfigError,
+  DEFAULT_PATH_TEMPLATES,
 } from '../plugin/paths.js'
 import { buildTierGuard } from '../plugin/tenancy.js'
 import { QqBridge } from '../plugin/bridge.js'
@@ -327,6 +328,50 @@ test('resolved paths feed the tenancy guard, legacy LLBOT files/state stay compa
       onebot: { enabled: false, groups: [] },
       pathConfig: prepared.meta,
     }
+
+    // DSH passes schema-defaulted config: default templates must not mask legacy dataDir or
+    // make archiveDir/mediaDir look explicitly configured (which would disable legacy fallback).
+    const schemaDefaulted = preparePathConfig({
+      rawConfig: {
+        dshHome: '${HOME}/dsh-home',
+        instanceRoot: '${DSH_HOME}/..',
+        dataRoot: DEFAULT_PATH_TEMPLATES.dataRoot,
+        settingsFile: DEFAULT_PATH_TEMPLATES.settingsFile,
+        legacySettingsFile: DEFAULT_PATH_TEMPLATES.legacySettingsFile,
+        stateFile: DEFAULT_PATH_TEMPLATES.stateFile,
+        archiveDir: DEFAULT_PATH_TEMPLATES.archiveDir,
+        legacyArchiveDir: DEFAULT_PATH_TEMPLATES.legacyArchiveDir,
+        mediaDir: DEFAULT_PATH_TEMPLATES.mediaDir,
+        workspacePath: '${INSTANCE_ROOT}/legacy-workspace',
+        workspaceRoot: '${INSTANCE_ROOT}/qq-workspaces',
+        sharedWorkspacePath: '${INSTANCE_ROOT}/qq-shared',
+        chatHistoryDir: 'chat-history/onebot',
+        perChatWorkspace: true,
+        onebot: { enabled: false, groups: [] },
+      },
+      env: { HOME: home },
+      cwd: dir,
+      instanceConfigPath: null,
+    })
+    assert.equal(schemaDefaulted.meta.explicit.archiveDir, false)
+    assert.equal(schemaDefaulted.meta.explicit.mediaDir, false)
+    assert.equal(schemaDefaulted.paths.archiveDir, path.join(config.dshHome, 'qq-bridge', 'onebot'))
+    assert.equal(schemaDefaulted.paths.workspacePath, config.workspacePath)
+    const legacyAlias = preparePathConfig({
+      rawConfig: {
+        dshHome: '${HOME}/dsh-home',
+        dataRoot: '${DSH_HOME}/qq-bridge',
+        archiveDir: DEFAULT_PATH_TEMPLATES.archiveDir,
+        legacyArchiveDir: DEFAULT_PATH_TEMPLATES.legacyArchiveDir,
+        mediaDir: DEFAULT_PATH_TEMPLATES.mediaDir,
+        onebot: { enabled: false, groups: [], dataDir: '${HOME}/legacy-data' },
+      },
+      env: { HOME: home },
+      cwd: dir,
+      instanceConfigPath: null,
+    })
+    assert.equal(legacyAlias.paths.archiveDir, path.join(home, 'legacy-data'))
+    assert.equal(legacyAlias.meta.explicit.archiveDir, true)
     const tier = { name: 'guest', paths: 'workspace', allow: null, deny: [] }
     const guard = buildTierGuard(tier, path.join(config.workspaceRoot, 'group-a'), config.sharedWorkspacePath)
     assert.equal(guard({ name: 'read', arguments: { path: path.join(config.workspaceRoot, 'group-a', 'notes.md') } }), undefined)
