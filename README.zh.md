@@ -4,7 +4,7 @@
 
 TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器人提供只读群上下文，并接入 DeepSeek Harness（DSH）。
 
-链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取归档，以带只读标记的独立上下文条目**增量**注入（新会话/换代/DSH 压缩后重放一次有界窗口；非 user source），新会话开始时只注入一次静态工作区/格式/附件/出站说明（非 user 的 `qq-bridge-context`），后续每轮只带本轮路由与当前请求。唯一真实用户消息是当前请求，当前请求经 NowLuma 归档后的回声不会在同一轮再次注入；群可整群授权（`allowGroups`），群内成员无需逐个配对；设置页列出最近见到的官方群与发现的接收端群，支持一键授权/取消、允许归档、刷新（`get_group_list`）和映射，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。
+链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取归档，以带只读标记的独立上下文条目**增量**注入（新会话/换代/DSH 压缩后重放一次有界窗口；非 user source），新会话开始时只注入一次静态工作区/格式/附件/出站说明（非 user 的 `qq-bridge-context`），后续每轮只带本轮路由与当前请求。唯一真实用户消息是当前请求，当前请求经 NowLuma 归档后的回声不会在同一轮再次注入；群可整群授权（`allowGroups`），群内成员无需逐个配对；设置页列出最近见到的官方群与发现的接收端群，支持一键授权/取消、允许归档、刷新（`get_group_list`）和映射，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。每个 QQ 工作区的会话头部还提供可开合的 **QQ 记录** 浮窗：通过 `GET /api/qq-bridge?view=chats|history` 只读查询当前工作区映射聊天的归档（服务端按会话 cwd 收敛；共享工作区用 chatKey 切换聊天），支持新→旧分页、关键词搜索和成员/自己/官方机器人标记；响应不含群号、raw 或媒体路径。
 
 ## 模块
 
@@ -15,7 +15,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 | `src/adapters/llbot/` | OneBot 群归档适配器（兼容旧目录/导出名）：归一化 OneBot 11 事件、剥离开头 @ 机器人提及、下载会过期媒体并做 URL/大小/路径安全校验、归档；提供 `buildContext()`。无发送 API。 |
 | `src/plugin/` | DSH 插件（QQ 官方机器人 API v2）：每聊天工作区/权限档隔离、共享工作区边界、可配置路径层、斜杠命令、媒体；内置 OneBot 群归档服务与只读上下文注入。 |
 | `src/cli/` | 更新检测、OneBot 就绪探测、独立归档守护进程。 |
-| `src/tests/` | `node --test` 测试：分片、归一化、归档/上下文、媒体安全、更新检测、回复流、上下文角色、共享工作区、忽略规则、路径配置、部署配置与客户端构建。 |
+| `src/tests/` | `node --test` 测试：分片、归一化、归档/上下文、媒体安全、更新检测、回复流、上下文角色、共享工作区、忽略规则、路径配置、部署配置、客户端构建与工作区 QQ 聊天记录浮窗。 |
 
 ## 要求
 
@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 62 个 node:test 用例
+npm test            # 构建 + 63 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```

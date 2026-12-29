@@ -15,6 +15,7 @@
 - **OneBot 群归档（只收不发）**：按 OneBot v11 归档群消息/媒体到 SQLite 与 SHA-256 媒体文件；从不发消息，也不触发 DSH 回合。NowLuma/OneBot 事件经翻译层保留 raw 并标记 origin（`member`/`self`/`official-bot`）；self 与配置的官方机器人消息仍存库（按群+消息 ID 去重）但默认不注入。忽略噪音 ID / 纯 @ / 仅触发词消息按 ID 过滤，绝不按昵称。官方群 openid → OneBot 数字群号映射。
 - 归档群消息通过 `agent.inject` 以每条独立只读上下文条目（非 user source，`qq-group-archive`）**增量**注入；持久化会话游标只发送新消息，新会话/换代/游标被淘汰/DSH `compaction/summary` 时重锚一次有界**50 条种子窗口**。群可整群授权（`allowGroups`、群级待批、设置页一键授权/取消），群内成员无需逐个配对；设置页列出最近见到的官方群与发现的接收端群，支持一键允许归档、刷新与映射。新会话开始时注入一次静态工作区/格式/附件/出站说明（`qq-bridge-context`，非 user），后续每轮只发送本轮路由与当前请求。唯一真实用户消息是当前请求；当前请求经 NowLuma 归档后的回声（10 分钟内最新一条文本相同）只在当轮抑制，不会移除更早的相同消息。条目紧凑（`[时间] 昵称 (#ID): 正文`、`↪ 昵称 (#ID): …`、`[图片 attachments/archive/...]`），只读/字段语义由提示词/工作区说明统一解释，source 只带 kind/messageId/seq 等定位字段；归档媒体物化到私有工作区；`qq_history` 提供递进有界查询（list/around/details/search；search 必须缩小范围；self/官方机器人需显式包含并标注；仅当前映射群、无群号参数）。
 - 记忆与换代：`sessionTurnLimit` 默认 50，完成自动换代、旧日志保留；`session_search` 按工作区隔离。映射群归档导出到 `chat-history/onebot/group-<id>.md`。
+- 会话头部动作在每个 QQ 工作区（有映射时）提供可开合的 **QQ 记录** 浮窗；通过 `GET /api/qq-bridge?view=chats|history` 读取当前工作区映射聊天的归档：服务端按会话 cwd 收敛、新→旧分页、关键词搜索、成员/自己/官方机器人标记。共享工作区里有多个聊天时必须指定 `chatKey`；响应不含群号、raw 或媒体路径。
 - 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不拼接多个 attempt；只有已确认、单 attempt、无工具调用且回合跑满 `firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，拼接结果 === 完整最终文本。
 - 设置页与 `GET /api/qq-bridge` 可观测：归档/跳过计数、最近注入上下文等。
 
@@ -33,7 +34,7 @@
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
-核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（62 个用例）。
+核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（63 个用例）。
 
 ## 配置
 

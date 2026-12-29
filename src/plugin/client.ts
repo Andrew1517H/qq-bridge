@@ -191,6 +191,32 @@ const STRINGS = {
         onebotGroupsSeen: '最近活动 {time}',
         onebotGroupsRefreshFailed: '刷新群列表失败',
         onebotGroupsAllowedSaved: '已允许该群归档并保存',
+        historyOpen: 'QQ 记录',
+        historyTitle: 'QQ 聊天记录',
+        historyHint: '查看这个工作区已归档的 QQ 聊天消息（只读）',
+        historyRefresh: '刷新',
+        historyClose: '关闭',
+        historySearchPlaceholder: '在聊天记录中搜索关键词',
+        historySearch: '搜索',
+        historyClear: '清除',
+        historyLoading: '加载中…',
+        historyLoadMore: '加载更早',
+        historyEmpty: '（还没有归档消息）',
+        historyNoMatch: '（没有匹配的消息）',
+        historyNoArchive: '当前聊天还没有映射 OneBot 群归档。',
+        historyArchiveUnavailable: '归档数据库尚不可用；收到并归档消息后可在这里查看。',
+        historyFailed: '读取聊天记录失败',
+        historyCount: '共 {total} 条 · 已加载 {loaded} 条',
+        historyMatchCount: '匹配 {total} 条',
+        historySelf: '自己',
+        historyOfficialBot: '官方机器人',
+        historyUnknownSender: 'QQ 用户',
+        historyMediaImage: '图片',
+        historyMediaSticker: '表情',
+        historyMediaRecord: '语音',
+        historyMediaVideo: '视频',
+        historyMediaFile: '文件',
+        historyMediaOther: '附件',
       },
       en: {
         title: 'QQ bridge',
@@ -352,6 +378,32 @@ const STRINGS = {
         onebotGroupsSeen: 'last activity {time}',
         onebotGroupsRefreshFailed: 'Failed to refresh group list',
         onebotGroupsAllowedSaved: 'Group allowed for archiving and saved',
+        historyOpen: 'QQ log',
+        historyTitle: 'QQ chat history',
+        historyHint: 'Read the archived QQ messages received by this workspace',
+        historyRefresh: 'Refresh',
+        historyClose: 'Close',
+        historySearchPlaceholder: 'Search chat history',
+        historySearch: 'Search',
+        historyClear: 'Clear',
+        historyLoading: 'Loading…',
+        historyLoadMore: 'Load older',
+        historyEmpty: '(no archived messages yet)',
+        historyNoMatch: '(no matching messages)',
+        historyNoArchive: 'This chat is not mapped to a OneBot group archive yet.',
+        historyArchiveUnavailable: 'The archive database is not available yet; messages will appear here once archived.',
+        historyFailed: 'Failed to load chat history',
+        historyCount: '{total} total · {loaded} loaded',
+        historyMatchCount: '{total} matches',
+        historySelf: 'self',
+        historyOfficialBot: 'official bot',
+        historyUnknownSender: 'QQ user',
+        historyMediaImage: 'image',
+        historyMediaSticker: 'sticker',
+        historyMediaRecord: 'voice',
+        historyMediaVideo: 'video',
+        historyMediaFile: 'file',
+        historyMediaOther: 'attachment',
       },
     }
 
@@ -909,6 +961,236 @@ const STRINGS = {
         simulateSection)
     }
 
+    /** Timestamp shown in the history float; a fixed local format stays readable in every locale. */
+    const historyTime = (value) => {
+      const date = new Date(Number(value))
+      if (Number.isNaN(date.getTime())) return ''
+      const pad = (part) => String(part).padStart(2, '0')
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+    }
+
+    /** Localized sender label when an archived record has no nickname. */
+    const historySender = (message, t) => {
+      if (typeof message?.sender === 'string' && message.sender.trim().length > 0) return message.sender
+      if (message?.origin === 'self') return t('historySelf')
+      if (message?.origin === 'official-bot') return t('historyOfficialBot')
+      return t('historyUnknownSender')
+    }
+
+    /** Localized media chip text. */
+    const historyMedia = (media, t) => {
+      const labels = {
+        image: 'historyMediaImage', sticker: 'historyMediaSticker', record: 'historyMediaRecord',
+        video: 'historyMediaVideo', file: 'historyMediaFile',
+      }
+      const label = t(labels[media?.kind] ?? 'historyMediaOther')
+      return media?.fileName ? `${label} · ${media.fileName}` : label
+    }
+
+    /** Floating QQ chat history viewer mounted beside the conversation header. */
+    function QqHistoryPanel(props) {
+      const { t, chats, cwd, onClose } = props
+      const [chatId, setChatId] = React.useState(chats[0].id)
+      const [query, setQuery] = React.useState('')
+      const [applied, setApplied] = React.useState('')
+      const [messages, setMessages] = React.useState([])
+      const [meta, setMeta] = React.useState(null)
+      const [loading, setLoading] = React.useState(true)
+      const [moreLoading, setMoreLoading] = React.useState(false)
+      const [error, setError] = React.useState(null)
+      const [moreError, setMoreError] = React.useState(null)
+      const requestRef = React.useRef(0)
+      const alive = React.useRef(true)
+      const currentChat = chats.find((item) => item.id === chatId) ?? chats[0]
+
+      React.useEffect(() => () => {
+        alive.current = false
+        requestRef.current += 1
+      }, [])
+
+      React.useEffect(() => {
+        if (!chats.some((item) => item.id === chatId)) setChatId(chats[0].id)
+      }, [chats, chatId])
+
+      const fetchPage = React.useCallback(async (before) => {
+        const sequence = requestRef.current + 1
+        requestRef.current = sequence
+        if (before) {
+          setMoreLoading(true)
+          setMoreError(null)
+        }
+        else {
+          setMessages([])
+          setMeta(null)
+          setError(null)
+          setLoading(true)
+        }
+        try {
+          const params = new URLSearchParams({
+            view: 'history', cwd, chatKey: currentChat.id, limit: '40',
+          })
+          if (applied.length > 0) params.set('query', applied)
+          if (before) params.set('beforeMessageId', before)
+          const response = await fetch(`${API}?${params.toString()}`, { headers: { accept: 'application/json' } })
+          const payload = await response.json()
+          if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`)
+          if (!alive.current || sequence !== requestRef.current) return
+          const pageMessages = Array.isArray(payload?.messages) ? payload.messages : []
+          setMeta((current) => (before && current !== null
+            ? { ...current, hasMore: payload?.hasMore === true, nextBefore: payload?.nextBefore ?? null }
+            : {
+                archive: payload?.archive !== false,
+                reason: payload?.reason ?? '',
+                total: Number(payload?.total ?? pageMessages.length),
+                hasMore: payload?.hasMore === true,
+                nextBefore: payload?.nextBefore ?? null,
+              }))
+          setMessages((current) => (before ? [...current, ...pageMessages] : pageMessages))
+        } catch (failure) {
+          if (!alive.current || sequence !== requestRef.current) return
+          if (before) setMoreError(messageOf(failure))
+          else setError(messageOf(failure))
+        } finally {
+          if (alive.current && sequence === requestRef.current) {
+            setLoading(false)
+            setMoreLoading(false)
+          }
+        }
+      }, [applied, chatId, cwd])
+
+      React.useEffect(() => {
+        void fetchPage()
+      }, [fetchPage])
+
+      const submitSearch = (event) => {
+        event.preventDefault()
+        const next = query.trim()
+        if (next === applied) void fetchPage()
+        else setApplied(next)
+      }
+
+      const clearSearch = () => {
+        setQuery('')
+        setApplied('')
+      }
+
+      const statusMessage = () => {
+        if (loading) return h('p', { className: 'dshqq-history-state' }, t('historyLoading'))
+        if (error !== null) return h('p', { className: 'dshqq-notice dshqq-notice-error' }, `${t('historyFailed')}：${error}`)
+        if (meta?.archive === false) {
+          return h('p', { className: 'dshqq-history-state' }, meta?.reason === 'no-mapping' ? t('historyNoArchive') : t('historyArchiveUnavailable'))
+        }
+        if (messages.length === 0) return h('p', { className: 'dshqq-history-state' }, applied.length > 0 ? t('historyNoMatch') : t('historyEmpty'))
+        return null
+      }
+
+      const empty = statusMessage()
+
+      return h('section', {
+        className: 'dshqq-history-panel', role: 'dialog', 'aria-label': t('historyTitle'),
+      },
+        h('div', { className: 'dshqq-history-head' },
+          h('div', { className: 'dshqq-history-head-main' },
+            h('h3', { className: 'dshqq-history-title' }, t('historyTitle')),
+            chats.length > 1
+              ? h('select', {
+                  className: 'dshqq-select dshqq-history-select', value: chatId,
+                  'aria-label': t('historyTitle'), onChange: (event) => setChatId(event.target.value),
+                }, chats.map((chat) => h('option', { key: chat.id, value: chat.id }, chat.title)))
+              : h('span', { className: 'dshqq-history-chat' }, currentChat.title)),
+          h('div', { className: 'dshqq-history-head-actions' },
+            h('button', {
+              type: 'button', className: 'dshqq-btn', disabled: loading || moreLoading,
+              onClick: () => void fetchPage(),
+            }, t('historyRefresh')),
+            h('button', {
+              type: 'button', className: 'dshqq-btn', 'aria-label': t('historyClose'), title: t('historyClose'),
+              onClick: onClose,
+            }, '×'))),
+        h('form', { className: 'dshqq-history-search', onSubmit: submitSearch },
+          h('input', {
+            className: 'dshqq-input', value: query, placeholder: t('historySearchPlaceholder'),
+            'aria-label': t('historySearch'), onChange: (event) => setQuery(event.target.value),
+          }),
+          h('button', { className: 'dshqq-btn dshqq-btn-primary', type: 'submit' }, t('historySearch')),
+          applied.length > 0
+            ? h('button', { className: 'dshqq-btn', type: 'button', onClick: clearSearch }, t('historyClear'))
+            : null),
+        meta?.archive !== false && messages.length > 0
+          ? h('div', { className: 'dshqq-history-count' }, applied.length > 0
+              ? fill(t('historyMatchCount'), { total: meta?.total ?? messages.length })
+              : fill(t('historyCount'), { total: meta?.total ?? messages.length, loaded: messages.length }))
+          : null,
+        moreError !== null
+          ? h('p', { className: 'dshqq-notice dshqq-notice-error dshqq-history-more-error' }, `${t('historyFailed')}：${moreError}`)
+          : null,
+        h('div', { className: 'dshqq-history-list' }, empty !== null ? empty : messages.map((message) => h('article', {
+          key: message.id, className: 'dshqq-history-msg',
+        },
+          h('div', { className: 'dshqq-history-meta' },
+            h('span', { className: 'dshqq-history-sender' }, historySender(message, t)),
+            message.origin === 'self' ? h('span', { className: 'dshqq-pill' }, t('historySelf')) : null,
+            message.origin === 'official-bot' ? h('span', { className: 'dshqq-pill' }, t('historyOfficialBot')) : null,
+            h('time', { className: 'dshqq-history-time' }, historyTime(message.time))),
+          message.reply
+            ? h('div', { className: 'dshqq-history-reply' }, `↳ ${message.reply.sender || t('historyUnknownSender')}: ${message.reply.text}`)
+            : null,
+          message.text.length > 0 ? h('div', { className: 'dshqq-history-text' }, message.text) : null,
+          (message.media ?? []).length > 0
+            ? h('div', { className: 'dshqq-history-media' }, (message.media ?? []).map((media, index) => h('span', {
+                key: `${message.id}-media-${index}`, className: 'dshqq-pill',
+              }, historyMedia(media, t))))
+            : null))),
+        meta?.hasMore === true && meta?.nextBefore
+          ? h('div', { className: 'dshqq-history-foot' },
+              h('button', {
+                type: 'button', className: 'dshqq-btn', disabled: loading || moreLoading,
+                onClick: () => void fetchPage(meta.nextBefore),
+              }, moreLoading ? t('busy') : t('historyLoadMore')))
+          : null)
+    }
+
+    /** Conversation-header action that shows the history float only for a QQ workspace. */
+    function QqHistoryAction(props) {
+      const t = props.t ?? ((key) => STRINGS.zh[key] ?? key)
+      const { useSession, useDocumentPortal } = props
+      const cwd = useSession((snapshot) => snapshot?.cwd ?? '')
+      const Portal = useDocumentPortal()
+      const [chats, setChats] = React.useState(null)
+      const [open, setOpen] = React.useState(false)
+
+      React.useEffect(() => {
+        let cancelled = false
+        setChats(null)
+        if (cwd.length === 0) {
+          setChats([])
+          return undefined
+        }
+        fetch(`${API}?view=chats&cwd=${encodeURIComponent(cwd)}`, { headers: { accept: 'application/json' } })
+          .then(async (response) => {
+            const payload = await response.json()
+            if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`)
+            return payload
+          })
+          .then((payload) => {
+            if (!cancelled) setChats(Array.isArray(payload?.chats) ? payload.chats : [])
+          })
+          .catch(() => {
+            if (!cancelled) setChats([])
+          })
+        return () => { cancelled = true }
+      }, [cwd])
+
+      if (chats === null || chats.length === 0) return null
+      return h(React.Fragment, null,
+        h('style', null, CSS),
+        h('button', {
+          type: 'button', className: 'dshqq-float-toggle', title: t('historyHint'),
+          'aria-expanded': open, onClick: () => setOpen((value) => !value),
+        }, t('historyOpen')),
+        open ? h(Portal, null, h(QqHistoryPanel, { t, chats, cwd, onClose: () => setOpen(false) })) : null)
+    }
+
     const CSS = `
 .dshqq-root { display: flex; flex-direction: column; gap: 18px; }
 .dshqq-intro { margin: 0; font-size: 13px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }
@@ -947,6 +1229,32 @@ const STRINGS = {
 .dshqq-btn-primary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }
 .dshqq-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .dshqq-result { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.dshqq-float-toggle { flex: none; font: inherit; font-size: 12px; line-height: 1; padding: 5px 8px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; white-space: nowrap; }
+.dshqq-float-toggle:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.dshqq-float-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dshqq-history-panel { position: fixed; top: 64px; right: 16px; z-index: 1000; display: flex; flex-direction: column; width: min(430px, calc(100vw - 32px)); height: min(70vh, 620px); border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18); overflow: hidden; }
+.dshqq-history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshqq-history-head-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dshqq-history-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.dshqq-history-title { margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
+.dshqq-history-chat { font-size: 12px; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dshqq-history-select { max-width: 160px; font-size: 12px; padding: 4px 6px; }
+.dshqq-history-search { display: flex; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshqq-history-search .dshqq-input { padding: 5px 8px; font-size: 12px; }
+.dshqq-history-count { padding: 6px 12px; font-size: 11px; color: var(--dsw-alias-label-secondary); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshqq-history-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 10px; }
+.dshqq-history-msg { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dshqq-history-msg:last-child { border-bottom: none; padding-bottom: 0; }
+.dshqq-history-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dshqq-history-sender { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dshqq-history-time { margin-left: auto; font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.dshqq-history-text { font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.dshqq-history-reply { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); padding-left: 8px; border-left: 2px solid var(--dsw-alias-border-l2); white-space: pre-wrap; word-break: break-word; }
+.dshqq-history-media { display: flex; flex-wrap: wrap; gap: 6px; }
+.dshqq-history-media .dshqq-pill { font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dshqq-history-state { margin: 0; padding: 14px 2px; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
+.dshqq-history-foot { display: flex; justify-content: center; padding: 8px 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.dshqq-history-panel .dshqq-history-more-error { padding: 6px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 `
 
     return {
@@ -961,6 +1269,12 @@ const STRINGS = {
           locale: NS,
           label: () => t('title'),
         }, QqPage))
+        ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
+          name: 'conversation.session.header.actions',
+          id: 'qq-history',
+          order: 60,
+          locale: NS,
+        }, QqHistoryAction))
       },
     }
   },
