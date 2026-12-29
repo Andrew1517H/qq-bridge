@@ -1,5 +1,5 @@
 // @ts-nocheck — integrated with the legacy DSH plugin bridge (untyped host context).
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LlbotAdapter } from '../adapters/llbot/adapter.js'
 import { classifyMessageOrigin, normalizeGroupMessage, stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
@@ -44,6 +44,14 @@ export const DEFAULT_ONEBOT_SETTINGS = {
 }
 /** Legacy alias for {@link DEFAULT_ONEBOT_SETTINGS}. */
 export const DEFAULT_LLBOT_SETTINGS = DEFAULT_ONEBOT_SETTINGS
+
+/** Durable retry queue for keyword-wake relays that could not be sent immediately. */
+const KEYWORD_RELAY_QUEUE_FILE = 'keyword-relay-queue.json'
+const KEYWORD_RELAY_QUEUE_MAX = 200
+const KEYWORD_RELAY_MAX_ATTEMPTS = 5
+/** Bounded startup history catch-up: one newest page plus older pages until the archive watermark. */
+const HISTORY_CATCH_UP_PAGE_SIZE = 100
+const HISTORY_CATCH_UP_MAX_PAGES = 5
 
 function asStringArray(value) {
   if (Array.isArray(value)) return value.map((entry) => String(entry ?? '').trim()).filter((entry) => entry.length > 0)
@@ -355,7 +363,15 @@ export class OneBotArchiveService {
   stats
   lastRelayError
   canRelayGroup
+  canRelayNow
   relayLastAt
+  relayQueue
+  relayQueuePath
+  relayFlushPromise
+  relayRetryTimer
+  relayRetryDue
+  holdRelayQueue
+  lastCatchUp
 
   constructor(options) {
     this.settings = normalizeOneBotSettings(options.settings, options.settings)
@@ -371,7 +387,15 @@ export class OneBotArchiveService {
     this.stats = { seen: 0, archived: 0, skipped: 0, relayed: 0, relayFailed: 0 }
     this.lastRelayError = null
     this.canRelayGroup = typeof options.canRelayGroup === 'function' ? options.canRelayGroup : null
+    this.canRelayNow = typeof options.canRelayNow === 'function' ? options.canRelayNow : null
     this.relayLastAt = new Map()
+    this.relayQueue = []
+    this.relayQueuePath = ''
+    this.relayFlushPromise = null
+    this.relayRetryTimer = null
+    this.relayRetryDue = 0
+    this.holdRelayQueue = false
+    this.lastCatchUp = null
     this.archiveDir = typeof options.archiveDir === 'string' ? options.archiveDir.trim() : ''
     this.legacyArchiveDir = typeof options.legacyArchiveDir === 'string' ? options.legacyArchiveDir.trim() : ''
     this.mediaDir = typeof options.mediaDir === 'string' ? options.mediaDir.trim() : ''
@@ -384,6 +408,7 @@ export class OneBotArchiveService {
     this.discoveredGroups = new Map()
     this.knownGroups = []
     this.groupCachePath = ''
+    this.loadRelayQueue()
   }
 
   resolveDataDir(dshHome) {
@@ -423,6 +448,7 @@ export class OneBotArchiveService {
     if (this.settings.groups.length === 0) return { ok: false, error: '未允许任何群：请在 OneBot 群归档设置里填写要归档的群号，或填 * 允许全部群' }
     if (!this.accessToken) return { ok: false, error: `缺少 OneBot 群归档 access token（凭据名 ${this.settings.accessTokenRef}）` }
     if (typeof dshHome === 'string' && dshHome.trim().length > 0) this.dshHome = dshHome.trim()
+    this.loadRelayQueue()
     const dataDir = this.resolveDataDir(this.dshHome)
     const mediaDir = this.resolveMediaDir(dshHome, dataDir)
     this.groupCachePath = join(dataDir, 'groups.json')
@@ -490,6 +516,13 @@ export class OneBotArchiveService {
         this.report('处理 OneBot 关键词唤醒失败', error)
       })
     })
+    // Before opening the live WS, catch up messages missed while DSH was down. The adapter hooks above turn
+    // keyword matches into queued wake tasks; the official bot connection flushes them when it is ready.
+    try {
+      this.lastCatchUp = await this.catchUpRecentHistory()
+    } catch (error) {
+      this.report('OneBot 重启后历史补处理失败', error)
+    }
     this.adapter.start((error) => {
       this.lastError = error instanceof Error ? error.message : String(error)
       this.report('OneBot 群归档事件处理失败', error)
@@ -816,8 +849,193 @@ export class OneBotArchiveService {
       lastError: this.lastError,
       lastRelayError: this.lastRelayError,
       lastEvent: this.lastEvent,
+      pendingRelays: this.relayQueue.length,
+      lastCatchUp: this.lastCatchUp,
       groups: this.groupList(),
     }
+  }
+
+  /** Persistent retry queue lives next to the archive database (never in a shared workspace). */
+  relayQueueFile() {
+    const settingsData = String(this.settings?.dataDir ?? '').trim()
+    const archive = String(this.archiveDir ?? '').trim()
+    if (!this.dshHome && !settingsData && !archive) return ''
+    const dataDir = this.resolveDataDir(this.dshHome)
+    return dataDir ? join(dataDir, KEYWORD_RELAY_QUEUE_FILE) : ''
+  }
+
+  loadRelayQueue() {
+    this.relayQueuePath = this.relayQueueFile()
+    if (!this.relayQueuePath || !existsSync(this.relayQueuePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.relayQueuePath, 'utf8'))
+      const rawItems = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : []
+      const byKey = new Map()
+      for (const raw of rawItems) {
+        const groupId = String(raw?.groupId ?? '').trim()
+        const messageId = String(raw?.messageId ?? '').trim()
+        if (!/^\d+$/u.test(groupId) || messageId.length === 0) continue
+        const key = groupId + ':' + messageId
+        if (byKey.has(key)) continue
+        byKey.set(key, {
+          groupId,
+          messageId,
+          timestamp: Number(raw?.timestamp) || Date.now(),
+          queuedAt: Number(raw?.queuedAt) || Date.now(),
+          attempts: Math.max(0, Math.floor(Number(raw?.attempts) || 0)),
+          ...(raw?.lastError ? { lastError: String(raw.lastError).slice(0, 500) } : {}),
+        })
+      }
+      this.relayQueue = [...byKey.values()].slice(-KEYWORD_RELAY_QUEUE_MAX)
+    } catch (error) {
+      this.relayQueue = []
+      this.report('读取 OneBot 关键词唤醒队列失败', error)
+    }
+  }
+
+  saveRelayQueue() {
+    if (!this.relayQueuePath) return
+    try {
+      mkdirSync(dirname(this.relayQueuePath), { recursive: true })
+      const tmpPath = this.relayQueuePath + '.tmp-' + String(process.pid)
+      writeFileSync(tmpPath, JSON.stringify({ version: 1, items: this.relayQueue }, null, 2) + '\n', 'utf8')
+      renameSync(tmpPath, this.relayQueuePath)
+    } catch (error) {
+      this.report('保存 OneBot 关键词唤醒队列失败', error)
+    }
+  }
+
+  queueRelayItem(message, detail = {}) {
+    const groupId = String(message?.groupId ?? '').trim()
+    const messageId = String(message?.messageId ?? '').trim()
+    if (!/^\d+$/u.test(groupId) || messageId.length === 0) return false
+    const key = groupId + ':' + messageId
+    const existing = this.relayQueue.find((item) => item.groupId === groupId && item.messageId === messageId)
+    if (existing) {
+      if (detail?.lastError) existing.lastError = String(detail.lastError).slice(0, 500)
+      if (Number(detail?.attempts) > (Number(existing.attempts) || 0)) existing.attempts = Math.floor(Number(detail.attempts))
+      this.saveRelayQueue()
+      return false
+    }
+    this.relayQueue.push({
+      groupId,
+      messageId,
+      timestamp: Number(message?.timestamp) || Date.now(),
+      queuedAt: Date.now(),
+      attempts: Math.max(0, Math.floor(Number(detail?.attempts) || 0)),
+      ...(detail?.lastError ? { lastError: String(detail.lastError).slice(0, 500) } : {}),
+    })
+    if (this.relayQueue.length > KEYWORD_RELAY_QUEUE_MAX) this.relayQueue.splice(0, this.relayQueue.length - KEYWORD_RELAY_QUEUE_MAX)
+    this.saveRelayQueue()
+    return true
+  }
+
+  scheduleRelayFlush(delayMs) {
+    if (this.settings?.keywordRelay?.enabled !== true) return
+    const delay = Math.max(0, Math.floor(Number(delayMs) || 0))
+    const due = Date.now() + delay
+    if (this.relayRetryTimer && this.relayRetryDue <= due) return
+    if (this.relayRetryTimer) clearTimeout(this.relayRetryTimer)
+    this.relayRetryDue = due
+    this.relayRetryTimer = setTimeout(() => {
+      this.relayRetryTimer = null
+      this.relayRetryDue = 0
+      this.flushPendingRelays().catch((error) => this.report('重试 OneBot 关键词唤醒队列失败', error))
+    }, delay)
+    this.relayRetryTimer.unref?.()
+  }
+
+  clearRelayRetryTimer() {
+    if (this.relayRetryTimer) { clearTimeout(this.relayRetryTimer); this.relayRetryTimer = null }
+    this.relayRetryDue = 0
+  }
+
+  relayTargetId() {
+    return (this.settings.officialBotIds ?? []).map(String).find((id) => /^\d+$/u.test(id))
+  }
+
+  async sendRelayMessage(message) {
+    const targetId = this.relayTargetId()
+    if (targetId === undefined) throw new Error('未在 officialBotIds 中配置数字 QQ 号的官方机器人账号')
+    const client = this.adapter?.client
+    if (!client || typeof client.call !== 'function') throw new Error('OneBot 客户端尚未就绪')
+    const sender = String(message.senderName ?? '').replace(/\s+/gu, ' ').trim() || '群成员'
+    const flat = String(message.text ?? '').replace(/\s+/gu, ' ').trim()
+    const preview = flat.length > 200 ? flat.slice(0, 200) + '…' : flat
+    const wakeText = '请回复关键词消息（' + sender + '）：' + preview
+    const sent = await client.call('send_group_msg', {
+      group_id: Number(message.groupId),
+      message: [
+        { type: 'at', data: { qq: targetId } },
+        { type: 'text', data: { text: ' ' + wakeText } },
+      ],
+    })
+    return sent?.message_id ?? null
+  }
+
+  /** Send queued keyword wakes in order once the official bot is connected. At-least-once across crashes. */
+  async flushPendingRelays() {
+    if (this.relayFlushPromise) return this.relayFlushPromise
+    this.relayFlushPromise = this.flushPendingRelaysInternal().finally(() => { this.relayFlushPromise = null })
+    return this.relayFlushPromise
+  }
+
+  async flushPendingRelaysInternal() {
+    const relay = this.settings.keywordRelay
+    if (!relay || relay.enabled !== true) return { relayed: 0, remaining: this.relayQueue.length, reason: 'disabled' }
+    if (this.relayQueue.length === 0) return { relayed: 0, remaining: 0 }
+    const ready = typeof this.canRelayNow !== 'function' || this.canRelayNow() === true
+    if (!ready) return { relayed: 0, remaining: this.relayQueue.length, reason: 'not-ready' }
+    const client = this.adapter?.client
+    if (!client || typeof client.call !== 'function') return { relayed: 0, remaining: this.relayQueue.length, reason: 'client-not-ready' }
+    const archive = this.adapter?.archive
+    if (!archive || typeof archive.getMessageById !== 'function') return { relayed: 0, remaining: this.relayQueue.length, reason: 'archive-not-ready' }
+    const mapped = new Set(Object.values(this.settings.groupMap ?? {}).map(String))
+    const cooldownMs = Math.max(0, Number(relay.cooldownSeconds ?? 30) || 0) * 1000
+    let relayed = 0
+    let changed = false
+    let index = 0
+    while (index < this.relayQueue.length) {
+      const item = this.relayQueue[index]
+      const groupId = String(item.groupId ?? '')
+      const messageId = String(item.messageId ?? '')
+      const allowed = mapped.has(groupId) && (typeof this.canRelayGroup !== 'function' || this.canRelayGroup(groupId) === true)
+      if (!allowed) { this.relayQueue.splice(index, 1); changed = true; continue }
+      const message = archive.getMessageById(groupId, messageId)
+      if (!message || message.origin !== 'member') { this.relayQueue.splice(index, 1); changed = true; continue }
+      const now = Date.now()
+      if (cooldownMs > 0) {
+        const remaining = cooldownMs - (now - Number(this.relayLastAt.get(groupId) ?? 0))
+        if (remaining > 0) { this.scheduleRelayFlush(remaining); index += 1; continue }
+      }
+      this.relayLastAt.set(groupId, now)
+      try {
+        await this.sendRelayMessage(message)
+        this.stats.relayed += 1
+        this.lastRelayError = null
+        this.relayQueue.splice(index, 1)
+        changed = true
+        relayed += 1
+      } catch (error) {
+        this.stats.relayFailed += 1
+        const detail = error instanceof Error ? error.message : String(error)
+        this.lastRelayError = '关键词唤醒消息发送失败：' + detail
+        if (error instanceof Error) this.report('发送 OneBot 关键词唤醒消息失败', error)
+        item.attempts = (Number(item.attempts) || 0) + 1
+        item.lastError = detail.slice(0, 500)
+        item.lastAttemptAt = Date.now()
+        changed = true
+        if (item.attempts >= KEYWORD_RELAY_MAX_ATTEMPTS) {
+          this.relayQueue.splice(index, 1)
+        } else {
+          index += 1
+          this.scheduleRelayFlush(cooldownMs > 0 ? cooldownMs : Math.min(30000, 2000 * item.attempts))
+        }
+        break
+      }
+    }
+    if (changed) this.saveRelayQueue()
+    return { relayed, remaining: this.relayQueue.length }
   }
 
   /**
@@ -836,7 +1054,7 @@ export class OneBotArchiveService {
     if (!/^\d+$/u.test(groupId)) return { relayed: false, reason: 'group' }
     const mappedGroups = Object.values(this.settings.groupMap ?? {}).map(String)
     if (!mappedGroups.includes(groupId)) return { relayed: false, reason: 'unmapped' }
-    const targetId = (this.settings.officialBotIds ?? []).map(String).find((id) => /^\d+$/u.test(id))
+    const targetId = this.relayTargetId()
     const segments = Array.isArray(message.segments) ? message.segments : []
     const alreadyMentioned = targetId !== undefined && segments.some((segment) => {
       if (segment === null || typeof segment !== 'object') return false
@@ -863,42 +1081,154 @@ export class OneBotArchiveService {
     const now = Date.now()
     const cooldownMs = Math.max(0, Number(relay.cooldownSeconds ?? 30) || 0) * 1000
     const lastAt = Number(this.relayLastAt.get(groupId) ?? 0)
-    if (cooldownMs > 0 && now - lastAt < cooldownMs) return { relayed: false, reason: 'cooldown' }
+    const cooldownActive = cooldownMs > 0 && now - lastAt < cooldownMs
+    const ready = typeof this.canRelayNow !== 'function' || this.canRelayNow() === true
+    if (this.holdRelayQueue || !ready) {
+      const queued = this.queueRelayItem(message)
+      return { relayed: false, reason: 'queued', queued }
+    }
+    if (cooldownActive) {
+      const queued = this.queueRelayItem(message)
+      this.scheduleRelayFlush(cooldownMs - (now - lastAt))
+      return { relayed: false, reason: 'cooldown', queued }
+    }
     // Reserve the cooldown before awaiting I/O so concurrent messages cannot double-send.
     this.relayLastAt.set(groupId, now)
-    const fail = (error) => {
-      this.stats.relayFailed += 1
-      const detail = error instanceof Error ? error.message : String(error)
-      this.lastRelayError = `关键词唤醒消息发送失败：${detail}`
-      if (error instanceof Error) this.report('发送 OneBot 关键词唤醒消息失败', error)
-      return { relayed: false, reason: 'send-failed', error: detail }
-    }
-    if (targetId === undefined) return fail('未在 officialBotIds 中配置数字 QQ 号的官方机器人账号')
-    const client = this.adapter?.client
-    if (!client || typeof client.call !== 'function') return fail('OneBot 客户端尚未就绪')
-    const sender = String(message.senderName ?? '').replace(/\s+/gu, ' ').trim() || '群成员'
-    const flat = text.replace(/\s+/gu, ' ').trim()
-    const preview = flat.length > 200 ? `${flat.slice(0, 200)}…` : flat
-    const wakeText = `请回复关键词消息（${sender}）：${preview}`
     try {
-      const sent = await client.call('send_group_msg', {
-        group_id: Number(groupId),
-        message: [
-          { type: 'at', data: { qq: targetId } },
-          { type: 'text', data: { text: ` ${wakeText}` } },
-        ],
-      })
+      const messageId = await this.sendRelayMessage(message)
       this.stats.relayed += 1
       this.lastRelayError = null
-      return { relayed: true, messageId: sent?.message_id ?? null }
+      return { relayed: true, messageId }
     } catch (error) {
-      return fail(error)
+      this.stats.relayFailed += 1
+      const detail = error instanceof Error ? error.message : String(error)
+      this.lastRelayError = '关键词唤醒消息发送失败：' + detail
+      if (error instanceof Error) this.report('发送 OneBot 关键词唤醒消息失败', error)
+      const queued = this.queueRelayItem(message, { attempts: 1, lastError: detail })
+      if (queued) this.scheduleRelayFlush(cooldownMs > 0 ? cooldownMs : 2000)
+      return { relayed: false, reason: 'send-failed', error: detail, queued }
     }
+  }
+
+  /**
+   * Fetch recent receiver history for mapped groups and archive anything missing since each group's archive
+   * watermark. NowLuma history events omit post_type/self_id, so restore those before normalization; keyword
+   * matches are held in the durable queue while catching up, then flushed in chronological order.
+   */
+  async catchUpRecentHistory(options = {}) {
+    const adapter = this.adapter
+    const summary = { groups: 0, fetched: 0, archived: 0, skippedOld: 0, skippedNoBaseline: 0, errors: 0, pages: 0 }
+    if (!adapter || typeof adapter.ingestEvent !== 'function') return { ...summary, reason: 'not-ready' }
+    if (!this.selfId) return { ...summary, reason: 'self-id-missing' }
+    const client = adapter.client
+    if (!client || typeof client.getGroupMsgHistory !== 'function') return { ...summary, reason: 'history-unavailable' }
+    const archive = adapter.archive
+    if (!archive || typeof archive.getRecent !== 'function') return { ...summary, reason: 'archive-unavailable' }
+    const groups = uniqueStrings(Object.values(this.settings.groupMap ?? {}).map(String)).filter((id) => /^\d+$/u.test(id))
+    if (groups.length === 0) return summary
+    const requestedCount = Number(options.count)
+    const pageSize = Number.isFinite(requestedCount) && requestedCount > 0 ? Math.min(200, Math.floor(requestedCount)) : HISTORY_CATCH_UP_PAGE_SIZE
+    const requestedPages = Number(options.maxPages)
+    const maxPages = Number.isFinite(requestedPages) && requestedPages > 0 ? Math.min(20, Math.floor(requestedPages)) : HISTORY_CATCH_UP_MAX_PAGES
+    const previousHold = this.holdRelayQueue
+    this.holdRelayQueue = true
+    try {
+      for (const groupId of groups) {
+        summary.groups += 1
+        const recent = archive.getRecent(groupId, 1)
+        const baseline = Number(Array.isArray(recent) && recent[0] ? recent[0].timestamp : NaN)
+        if (!Number.isFinite(baseline) || baseline <= 0) { summary.skippedNoBaseline += 1; continue }
+        const collected = new Map()
+        let anchor
+        for (let page = 0; page < maxPages; page += 1) {
+          let result
+          try {
+            result = await client.getGroupMsgHistory(groupId, {
+              count: pageSize,
+              reverseOrder: page > 0,
+              ...(anchor !== undefined ? { messageId: anchor } : {}),
+            })
+          } catch (error) {
+            summary.errors += 1
+            this.report('补齐 OneBot 群 ' + groupId + ' 历史失败', error)
+            break
+          }
+          const events = this.historyEvents(result)
+          summary.pages += 1
+          summary.fetched += events.length
+          if (events.length === 0) break
+          for (const event of events) {
+            if (!event || typeof event !== 'object') continue
+            const eventGroup = event.group_id !== undefined ? String(event.group_id) : groupId
+            if (eventGroup !== groupId) continue
+            const key = String(event.message_id ?? event.message_seq ?? (String(event.time) + ':' + String(event.user_id ?? '')))
+            if (key.length === 0 || collected.has(key)) continue
+            collected.set(key, event)
+          }
+          const firstTime = Math.min(...events.map((event) => Number(event?.time)).filter((time) => Number.isFinite(time)))
+          const first = [...events].sort((a, b) => this.historyEventOrder(a, b))[0]
+          if (events.length < pageSize) break
+          if (!Number.isFinite(firstTime) || Math.round(firstTime * 1000) <= baseline) break
+          const nextAnchor = String(first?.message_id ?? '')
+          if (!nextAnchor || nextAnchor === anchor) break
+          anchor = nextAnchor
+        }
+        const ordered = [...collected.values()].sort((a, b) => this.historyEventOrder(a, b))
+        for (const rawEvent of ordered) {
+          const time = Number(rawEvent.time)
+          if (!Number.isFinite(time) || time <= 0) continue
+          if (Math.round(time * 1000) < baseline) { summary.skippedOld += 1; continue }
+          const event = {
+            ...rawEvent,
+            group_id: rawEvent.group_id ?? Number(groupId),
+            post_type: rawEvent.post_type ?? 'message',
+            self_id: rawEvent.self_id ?? this.selfId,
+          }
+          try {
+            const ingested = await adapter.ingestEvent(event)
+            if (ingested && ingested.inserted === true) summary.archived += 1
+          } catch (error) {
+            summary.errors += 1
+            this.report('补齐 OneBot 群 ' + groupId + ' 历史消息失败', error)
+          }
+        }
+      }
+    } finally {
+      this.holdRelayQueue = previousHold
+    }
+    if (!previousHold && this.relayQueue.length > 0) {
+      try { await this.flushPendingRelays() } catch (error) { this.report('补处理后发送关键词唤醒队列失败', error) }
+    }
+    this.lastCatchUp = { at: Date.now(), ...summary }
+    return summary
+  }
+
+  historyEvents(result) {
+    if (Array.isArray(result)) return result
+    if (!result || typeof result !== 'object') return []
+    if (Array.isArray(result.messages)) return result.messages
+    if (result.data && typeof result.data === 'object' && Array.isArray(result.data.messages)) return result.data.messages
+    return []
+  }
+
+  historyEventOrder(a, b) {
+    const at = Number(a?.time) || 0
+    const bt = Number(b?.time) || 0
+    if (at !== bt) return at - bt
+    const as = String(a?.message_seq ?? a?.message_id ?? '')
+    const bs = String(b?.message_seq ?? b?.message_id ?? '')
+    const an = Number(as)
+    const bn = Number(bs)
+    if (Number.isFinite(an) && Number.isFinite(bn) && an !== bn) return an - bn
+    return as.localeCompare(bs)
   }
 
   stop() {
     this.running = false
     this.relayLastAt?.clear()
+    this.clearRelayRetryTimer()
+    this.saveRelayQueue()
+    this.holdRelayQueue = false
     try { this.adapter?.close() } catch { /* ignore */ }
     this.adapter = null
     try { this.passiveArchive?.close() } catch { /* ignore */ }

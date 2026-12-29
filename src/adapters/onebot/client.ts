@@ -90,12 +90,16 @@ export class OneBotClient {
     return this.call('get_msg', { message_id: Number(messageId) })
   }
 
-  async getGroupMsgHistory(groupId: string | number, options: { messageSeq?: number; count?: number } = {}) {
-    return this.call('get_group_msg_history', {
+  async getGroupMsgHistory(groupId: string | number, options: { messageId?: number | string; messageSeq?: number; count?: number; reverseOrder?: boolean } = {}) {
+    const params: Record<string, unknown> = {
       group_id: Number(groupId),
-      message_seq: options.messageSeq ?? 0,
       count: options.count ?? 20,
-    })
+      reverse_order: options.reverseOrder ?? false,
+    }
+    // NowLuma pages by message_id; older OneBot implementations may use message_seq.
+    if (options.messageId !== undefined) params.message_id = Number(options.messageId)
+    if (options.messageSeq !== undefined) params.message_seq = options.messageSeq
+    return this.call('get_group_msg_history', params)
   }
 
   async getImage(file: string) {
