@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/tests/chunk.test.js dist/tests/normalize.test.js dist/tests/llbot-auth.test.js dist/tests/llbot-service.test.js dist/tests/archive.test.js dist/tests/update-check.test.js dist/tests/llbot-adapter.test.js dist/tests/reply-stream.test.js dist/tests/reply-lease.test.js dist/tests/context-role.test.js dist/tests/safety.test.js dist/tests/media-client.test.js dist/tests/path-config.test.js dist/tests/deploy-plugin.test.js",
+    "test": "npm run build && node --test dist/tests/chunk.test.js dist/tests/normalize.test.js dist/tests/llbot-auth.test.js dist/tests/llbot-service.test.js dist/tests/archive.test.js dist/tests/update-check.test.js dist/tests/llbot-adapter.test.js dist/tests/reply-stream.test.js dist/tests/reply-lease.test.js dist/tests/quote-context.test.js dist/tests/manual-replay.test.js dist/tests/context-role.test.js dist/tests/safety.test.js dist/tests/media-client.test.js dist/tests/path-config.test.js dist/tests/deploy-plugin.test.js",
     "check": "npm run test",
     "prepack": "npm run build",
     "update-check": "node dist/cli/update-check.js",
