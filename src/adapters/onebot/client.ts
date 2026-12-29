@@ -78,6 +78,10 @@ export class OneBotClient {
     return this.call('get_group_info', { group_id: Number(groupId) })
   }
 
+  async getGroupList(): Promise<Array<{ group_id: number; group_name?: string; member_count?: number; max_member_count?: number }>> {
+    return this.call('get_group_list')
+  }
+
   async getGroupMemberInfo(groupId: string | number, userId: string | number) {
     return this.call('get_group_member_info', { group_id: Number(groupId), user_id: Number(userId) })
   }

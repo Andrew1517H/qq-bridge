@@ -81,8 +81,8 @@ const STRINGS = {
         bindConnected: 'gateway 已连上',
         bindNotConnected: '但 gateway 连接失败',
         bindScanner: '扫码者 openid',
-        allowTitle: '白名单',
-        allowHint: '这些 openid 可以直接使用机器人。',
+        allowTitle: '用户白名单（私聊 / 群成员）',
+        allowHint: '这些 openid 可以直接使用机器人（私聊或作为群内成员）。',
         allowPlaceholder: 'QQ openid',
         add: '加入',
         remove: '移除',
@@ -93,6 +93,27 @@ const STRINGS = {
         approve: '放行',
         deny: '拒绝',
         noPending: '（没有待批配对码）',
+        groupAuthTitle: '群授权（整群放行）',
+        groupAuthHint: '整群授权后，该群所有成员 @ 机器人都可直接使用，无需逐个配对。未授权群发消息会出现在待批配对码里；也可以在这里直接输入官方群 openid 授权。',
+        groupAuthPlaceholder: '官方群 openid',
+        groupAuthAdd: '授权本群',
+        groupAuthRemove: '取消整群授权',
+        groupAuthNone: '（还没有整群授权）',
+        groupAuthWildcard: 'config 里设了 allowGroups: ["*"]，等于所有群整群放行',
+        groupSeenTitle: '最近见到的官方群',
+        groupSeenHint: '被 @ 过的官方群会列在这里（即使还没授权）；可以一键整群授权，并从接收端群列表里选择映射。',
+        groupSeenNone: '（还没有发现官方群；把机器人拉进群并 @ 一次即可出现）',
+        groupSeenAuthorized: '已授权',
+        groupSeenPending: '待授权',
+        groupSeenAuthorize: '授权本群',
+        groupSeenRevoke: '取消授权',
+        groupSeenMapLabel: '映射接收端群',
+        groupSeenMapPlaceholder: '选择 OneBot 群',
+        groupSeenMap: '授权并映射',
+        groupSeenMapped: '已映射到 {groupId}',
+        groupSeenLast: '最近 {time}',
+        groupSeenCount: '{count} 次',
+        groupLinkDone: '已整群授权并映射',
         chatsTitle: '聊天 → 会话',
         chatsHint: '一个 QQ 聊天固定映射到一个 DSH 会话，重启后会接着上次的上下文。「忘记」只删映射并从侧边栏项目里摘掉，会话日志保留在磁盘上。',
         noChats: '（还没有聊天映射）',
@@ -119,6 +140,7 @@ const STRINGS = {
         noDefaultModel: '（默认模型未取到）',
         chatIdPlaceholder: '（留空=用发送者）',
         pendingKindSuffix: '（{kind}）',
+        pendingGroupPrefix: '群 ',
         llbotTitle: 'OneBot 群归档（只收不发 · OneBot v11）',
         llbotHint: 'OneBot 群归档只负责接收并归档群消息与媒体，从不发送消息，也不会自行触发 DSH。官方 QQ 机器人被 @ 时，按「群映射」读取对应 OneBot 群的最近归档，作为带只读标记的独立上下文注入后回复。先在 OneBot v11 侧配置 HTTP(127.0.0.1:3000) 和正向 WS(127.0.0.1:3001) 与同一 token；这里调整归档范围、忽略 ID、触发词、消息类型、群映射与上下文，保存即时生效。协议与部署见仓库 docs/onebot-group-archive.md。',
         llbotEnabled: '启用 OneBot 群归档（保存后生效）',
@@ -158,6 +180,17 @@ const STRINGS = {
         llbotSaved: 'OneBot 群归档设置已保存',
         llbotDataDir: '归档目录',
         llbotDisabledHint: '先勾选启用并填写归档群号（或 *）、token，并在上方填好群映射，再保存。',
+        onebotGroupsTitle: '接收端所在的 QQ 群（发现的群）',
+        onebotGroupsHint: '点“刷新群列表”从 OneBot 读取接收端已加入的群，也会从群事件自动发现。未允许的群点“允许归档”会一键加入归档白名单并保存（只重启归档服务，不影响官方机器人连接）。',
+        onebotGroupsRefresh: '刷新群列表',
+        onebotGroupsNone: '（还没有发现群；刷新列表或等接收端收到新消息）',
+        onebotGroupsAllow: '允许归档',
+        onebotGroupsAllowed: '已允许归档',
+        onebotGroupsMapped: '已映射',
+        onebotGroupsMembers: '{count} 人',
+        onebotGroupsSeen: '最近活动 {time}',
+        onebotGroupsRefreshFailed: '刷新群列表失败',
+        onebotGroupsAllowedSaved: '已允许该群归档并保存',
       },
       en: {
         title: 'QQ bridge',
@@ -209,8 +242,8 @@ const STRINGS = {
         bindConnected: 'gateway connected',
         bindNotConnected: 'but the gateway connection failed',
         bindScanner: 'Scanner openid',
-        allowTitle: 'Allowlist',
-        allowHint: 'These openids may use the bot directly.',
+        allowTitle: 'User allowlist (private / group members)',
+        allowHint: 'These openids may use the bot directly (in private chats or as group members).',
         allowPlaceholder: 'QQ openid',
         add: 'Add',
         remove: 'Remove',
@@ -221,6 +254,27 @@ const STRINGS = {
         approve: 'Approve',
         deny: 'Deny',
         noPending: '(no pending codes)',
+        groupAuthTitle: 'Group authorization (whole group)',
+        groupAuthHint: 'Once a group is authorized, every member can @ the bot without pairing individually. Unauthorized group messages appear as pending requests; you can also enter an official group openid here.',
+        groupAuthPlaceholder: 'Official group openid',
+        groupAuthAdd: 'Authorize group',
+        groupAuthRemove: 'Remove group authorization',
+        groupAuthNone: '(no group authorizations yet)',
+        groupAuthWildcard: 'config sets allowGroups: ["*"], so every group is authorized',
+        groupSeenTitle: 'Official groups seen recently',
+        groupSeenHint: 'Official groups where the bot was @-mentioned appear here even before authorization. Authorize the whole group and choose a receiver group mapping in one step.',
+        groupSeenNone: '(no official groups discovered yet — add the bot to a group and @ it once)',
+        groupSeenAuthorized: 'authorized',
+        groupSeenPending: 'pending',
+        groupSeenAuthorize: 'Authorize group',
+        groupSeenRevoke: 'Remove authorization',
+        groupSeenMapLabel: 'Map receiver group',
+        groupSeenMapPlaceholder: 'Choose a OneBot group',
+        groupSeenMap: 'Authorize & map',
+        groupSeenMapped: 'mapped to {groupId}',
+        groupSeenLast: 'last {time}',
+        groupSeenCount: '{count} events',
+        groupLinkDone: 'Group authorized and mapped',
         chatsTitle: 'Chat → session',
         chatsHint: 'One QQ chat is pinned to one DSH session and resumes the same context after a restart. Forget drops the mapping and removes it from the sidebar project; the session log stays on disk.',
         noChats: '(no chat mappings yet)',
@@ -247,6 +301,7 @@ const STRINGS = {
         noDefaultModel: '(no default model resolved)',
         chatIdPlaceholder: '(empty = the sender)',
         pendingKindSuffix: ' ({kind})',
+        pendingGroupPrefix: 'group ',
         llbotTitle: 'OneBot group archive (receive-only · OneBot v11)',
         llbotHint: 'The OneBot group archive only receives and archives group messages and media. It never sends messages and never triggers DSH turns. When the official QQ bot is mentioned, it reads the recent archive for the mapped OneBot group and injects each archived message as a separate read-only context entry before replying. Configure HTTP (127.0.0.1:3000) and forward WS (127.0.0.1:3001) plus the same token on the OneBot v11 side first. Archive scope, ignored ids, trigger words, message types, group map and context settings apply on save. See docs/onebot-group-archive.md.',
         llbotEnabled: 'Enable OneBot group archive (applies on save)',
@@ -286,6 +341,17 @@ const STRINGS = {
         llbotSaved: 'OneBot group archive settings saved',
         llbotDataDir: 'Archive directory',
         llbotDisabledHint: 'Tick enable, fill in archive groups (or *), a token and the group map above, then save.',
+        onebotGroupsTitle: 'QQ groups joined by the receiver (discovered)',
+        onebotGroupsHint: 'Click “Refresh group list” to read groups joined by the OneBot receiver, or let group events discover them. “Allow archive” adds a group to the archive allowlist and saves (restarts only the archive service, not the official bot connection).',
+        onebotGroupsRefresh: 'Refresh group list',
+        onebotGroupsNone: '(no groups discovered yet — refresh or wait for receiver events)',
+        onebotGroupsAllow: 'Allow archive',
+        onebotGroupsAllowed: 'archive allowed',
+        onebotGroupsMapped: 'mapped',
+        onebotGroupsMembers: '{count} members',
+        onebotGroupsSeen: 'last activity {time}',
+        onebotGroupsRefreshFailed: 'Failed to refresh group list',
+        onebotGroupsAllowedSaved: 'Group allowed for archiving and saved',
       },
     }
 
@@ -325,6 +391,8 @@ const STRINGS = {
       const [appId, setAppId] = React.useState('')
       const [clientSecret, setClientSecret] = React.useState('')
       const [allowInput, setAllowInput] = React.useState('')
+      const [groupInput, setGroupInput] = React.useState('')
+      const [groupTargets, setGroupTargets] = React.useState({})
       const [sim, setSim] = React.useState({ kind: 'c2c', userId: 'SIM-USER', chatId: '', text: '', dryRun: true })
       const [simResult, setSimResult] = React.useState(null)
       const alive = React.useRef(true)
@@ -543,6 +611,18 @@ const STRINGS = {
       }
       const lb = llbotForm
       const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', officialBotIds: '', triggerWords: '', groupMap: '' }
+      const applyLlbotSettings = (next) => {
+        if (next === null || next === undefined) return
+        setLlbBotForm(next)
+        setLlbBotText({
+          groups: (next.groups ?? []).join(', '),
+          users: (next.users ?? []).join(', '),
+          ignoreUserIds: (next.ignoreUserIds ?? next.ignoreSenders ?? []).join(', '),
+          officialBotIds: (next.officialBotIds ?? []).join(', '),
+          triggerWords: (next.triggerWords ?? []).join(', '),
+          groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
+        })
+      }
       const setLb = (patch) => setLlbBotForm((cur) => ({ ...(cur ?? {}), ...patch }))
       const setLbContext = (patch) => setLb({ context: { ...((lb ?? {}).context ?? {}), ...patch } })
       const lbInput = (value, onChange, placeholder, type) => h('input', {
@@ -562,6 +642,28 @@ const STRINGS = {
           h('p', { className: 'dshqq-hint' }, t('llbotHint')),
           lb === null ? h('p', { className: 'dshqq-empty' }, t('busy')) : h(React.Fragment, null,
             lbCheck(t('llbotEnabled'), lb.enabled === true, (v) => setLb({ enabled: v })),
+            h('div', { className: 'dshqq-section-sub' }, t('onebotGroupsTitle')),
+            h('p', { className: 'dshqq-hint' }, t('onebotGroupsHint')),
+            h('div', { className: 'dshqq-actions' },
+              button(t('onebotGroupsRefresh'), async () => {
+                const response = await call('refreshOneBotGroups')
+                if (response === null) return
+                if (response.result?.ok === true) setNotice({ kind: 'info', text: `${t('onebotGroupsTitle')}: ${(response.result.groups ?? []).length}` })
+                else setNotice({ kind: 'error', text: `${t('onebotGroupsRefreshFailed')}：${response.result?.error ?? ''}` })
+              })),
+            (llbot?.groups ?? []).length === 0
+              ? h('p', { className: 'dshqq-empty' }, t('onebotGroupsNone'))
+              : (llbot?.groups ?? []).map((group) => h('div', { className: 'dshqq-entry', key: 'onebot-group-' + group.groupId, style: { flexWrap: 'wrap' } },
+                h('span', { className: 'dshqq-value' }, `${group.name ? group.name + ' · ' : ''}${group.groupId}${group.memberCount ? ` · ${fill(t('onebotGroupsMembers'), { count: group.memberCount })}` : ''}`),
+                h('span', { className: `dshqq-pill ${group.allowed ? 'dshqq-pill-ok' : 'dshqq-pill-warn'}` }, group.allowed ? t('onebotGroupsAllowed') : t('groupSeenPending')),
+                group.mapped ? h('span', { className: 'dshqq-pill dshqq-pill-ok' }, t('onebotGroupsMapped')) : null,
+                group.allowed ? null : button(t('onebotGroupsAllow'), async () => {
+                  const response = await call('allowArchiveGroup', { groupId: group.groupId })
+                  if (response === null) return
+                  applyLlbotSettings(response.result?.settings)
+                  if (response.result?.warning) setNotice({ kind: 'error', text: response.result.warning })
+                  else setNotice({ kind: 'info', text: t('onebotGroupsAllowedSaved') })
+                }, { primary: true }))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotApi')), lbInput(lb.apiBase, (v) => setLb({ apiBase: v }), t('llbotApiPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotWs')), lbInput(lb.wsUrl, (v) => setLb({ wsUrl: v }), t('llbotWsPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotToken')), lbInput(llbotToken, setLlbBotToken, t('llbotTokenPlaceholder'), 'password')),
@@ -599,18 +701,7 @@ const STRINGS = {
                 const response = await call('setLlbotSettings', { settings: payload, accessToken: llbotToken })
                 if (response !== null) {
                   setLlbBotToken('')
-                  const next = response.result?.settings ?? response.status?.onebot?.settings ?? response.status?.llbot?.settings
-                  if (next) {
-                    setLlbBotForm(next)
-                    setLlbBotText({
-                      groups: (next.groups ?? []).join(', '),
-                      users: (next.users ?? []).join(', '),
-                      ignoreUserIds: (next.ignoreUserIds ?? next.ignoreSenders ?? []).join(', '),
-                      officialBotIds: (next.officialBotIds ?? []).join(', '),
-                      triggerWords: (next.triggerWords ?? []).join(', '),
-                      groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
-                    })
-                  }
+                  applyLlbotSettings(response.result?.settings ?? response.status?.onebot?.settings ?? response.status?.llbot?.settings)
                   const warning = response.result?.warning
                   if (typeof warning === 'string' && warning.length > 0) setNotice({ kind: 'error', text: warning })
                   else setNotice({ kind: 'info', text: t('llbotSaved') })
@@ -656,9 +747,68 @@ const STRINGS = {
             ? h('p', { className: 'dshqq-empty' }, t('noPending'))
             : (status?.pending ?? []).map(entry => h('div', { className: 'dshqq-entry', key: entry.code },
               h('span', { className: 'dshqq-code' }, entry.code),
-              h('span', { className: 'dshqq-value dshqq-mono' }, `${entry.userId}${fill(t('pendingKindSuffix'), { kind: entry.kind })}`),
+              h('span', { className: 'dshqq-value dshqq-mono' }, `${entry.kind === 'group' ? t('pendingGroupPrefix') + (entry.chatId || entry.groupOpenid || entry.userId) : entry.userId}${fill(t('pendingKindSuffix'), { kind: entry.kind })}`),
               button(t('approve'), () => void call('approve', { code: entry.code }), { primary: true }),
               button(t('deny'), () => void call('deny', { code: entry.code }))))))
+
+      const onebotGroupOptions = llbot?.groups ?? []
+      const groupAuthSection = section('groupAuthTitle',
+        h(React.Fragment, null,
+          h('p', { className: 'dshqq-hint' }, t('groupAuthHint')),
+          (status?.allowGroupsFrom ?? []).includes('*') ? h('p', { className: 'dshqq-notice' }, t('groupAuthWildcard')) : null,
+          (status?.allowGroups ?? []).length === 0
+            ? h('p', { className: 'dshqq-empty' }, t('groupAuthNone'))
+            : (status?.allowGroups ?? []).map((groupId) => h('div', { className: 'dshqq-entry', key: 'group-auth-' + groupId },
+              h('span', { className: 'dshqq-value dshqq-mono' }, groupId),
+              button(t('groupAuthRemove'), () => void call('revokeGroup', { groupId })))),
+          h('div', { className: 'dshqq-entry' },
+            h('input', {
+              className: 'dshqq-input', value: groupInput, placeholder: t('groupAuthPlaceholder'),
+              'aria-label': t('groupAuthPlaceholder'),
+              onChange: (event) => setGroupInput(event.target.value),
+            }),
+            button(t('groupAuthAdd'), async () => {
+              const result = await call('allowGroup', { groupId: groupInput })
+              if (result !== null) setGroupInput('')
+            })),
+          h('h4', { className: 'dshqq-subtitle' }, t('groupSeenTitle')),
+          h('p', { className: 'dshqq-hint' }, t('groupSeenHint')),
+          (status?.seenGroups ?? []).length === 0
+            ? h('p', { className: 'dshqq-empty' }, t('groupSeenNone'))
+            : (status?.seenGroups ?? []).map((entry) => {
+              const target = Object.prototype.hasOwnProperty.call(groupTargets, entry.chatId)
+                ? groupTargets[entry.chatId]
+                : (entry.mappedGroupId ?? '')
+              const options = [...onebotGroupOptions]
+              if (target !== '' && !options.some((group) => String(group.groupId) === String(target))) {
+                options.push({ groupId: String(target), name: '', allowed: true, mapped: true })
+              }
+              return h('div', { className: 'dshqq-entry', key: 'seen-group-' + entry.chatId, style: { flexWrap: 'wrap' } },
+                h('span', { className: 'dshqq-value dshqq-mono' }, entry.chatId),
+                h('span', { className: `dshqq-pill ${entry.allowed ? 'dshqq-pill-ok' : 'dshqq-pill-warn'}` }, entry.allowed ? t('groupSeenAuthorized') : t('groupSeenPending')),
+                entry.mappedGroupId === null || entry.mappedGroupId === undefined
+                  ? null
+                  : h('span', { className: 'dshqq-value dshqq-mono' }, fill(t('groupSeenMapped'), { groupId: entry.mappedGroupId })),
+                entry.allowed
+                  ? button(t('groupSeenRevoke'), () => void call('revokeGroup', { groupId: entry.chatId }))
+                  : button(t('groupSeenAuthorize'), () => void call('allowGroup', { groupId: entry.chatId }), { primary: true }),
+                h('select', {
+                  className: 'dshqq-input dshqq-select',
+                  value: target,
+                  'aria-label': t('groupSeenMapLabel'),
+                  onChange: (event) => setGroupTargets((cur) => ({ ...cur, [entry.chatId]: event.target.value })),
+                },
+                h('option', { value: '' }, t('groupSeenMapPlaceholder')),
+                ...options.map((group) => h('option', { key: 'target-' + entry.chatId + '-' + group.groupId, value: String(group.groupId) },
+                  `${group.name ? group.name + ' · ' : ''}${group.groupId}${group.allowed ? '' : ' (' + t('groupSeenPending') + ')'}`))),
+                button(t('groupSeenMap'), async () => {
+                  const response = await call('linkGroupPair', { officialChatId: entry.chatId, groupId: target })
+                  if (response === null) return
+                  applyLlbotSettings(response.result?.settings)
+                  setNotice({ kind: 'ok', text: t('groupLinkDone') })
+                  setGroupTargets((cur) => { const next = { ...cur }; delete next[entry.chatId]; return next })
+                }, { primary: true, disabled: target === '' }))
+            })))
 
       const chatsSection = section('chatsTitle',
         h(React.Fragment, null,
@@ -752,6 +902,7 @@ const STRINGS = {
         statusSection,
         llbotSection,
         credentialsSection,
+        groupAuthSection,
         pendingSection,
         allowSection,
         chatsSection,

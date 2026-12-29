@@ -140,6 +140,8 @@ export const Config = schema.object({
     .description('给 QQ 会话绑定的模型；省略时用进程的默认模型选择。'),
   allowFrom: schema.array(schema.string()).default([])
     .description("QQ openid 白名单，'*' 表示全部放行；白名单外的发送者走配对码流程。"),
+  allowGroups: schema.array(schema.string()).default([])
+    .description("整群授权：官方群 openid 白名单（支持 '*'）；授权后该群成员无需逐个配对，仍可被用户白名单/配置覆盖。"),
   pairing: schema.boolean().default(true)
     .description('未授权的发送者是否给配对码；设 false 时直接拒绝。'),
   pairingTtlMs: schema.number().default(3_600_000)
@@ -297,7 +299,7 @@ export function readConfig(raw, options = {}) {
   const config = prepared.config
   // YAML block/inline lists may carry numeric ids; schema string arrays accept only strings.
   const stringifyArray = (value) => Array.isArray(value) ? value.map((entry) => String(entry ?? '').trim()).filter((entry) => entry.length > 0) : value
-  for (const key of ['ignoreSenders', 'allowFrom']) {
+  for (const key of ['ignoreSenders', 'allowFrom', 'allowGroups']) {
     if (Array.isArray(config[key])) config[key] = stringifyArray(config[key])
   }
   if (config.onebot !== null && typeof config.onebot === 'object' && !Array.isArray(config.onebot)) {
@@ -348,6 +350,9 @@ export function readConfig(raw, options = {}) {
     model: text(seeded.model),
     allowFrom: Array.isArray(seeded.allowFrom)
       ? seeded.allowFrom.map(entry => String(entry).trim()).filter(entry => entry.length > 0)
+      : [],
+    allowGroups: Array.isArray(seeded.allowGroups)
+      ? seeded.allowGroups.map(entry => String(entry).trim()).filter((entry, index, list) => entry.length > 0 && list.indexOf(entry) === index)
       : [],
     pairing: seeded.pairing !== false,
     pairingTtlMs: positive(seeded.pairingTtlMs, fallback.pairingTtlMs),
@@ -440,7 +445,7 @@ export async function apply(ctx, rawConfig) {
   ctx.effect(() => ctx.commands.register({
     name: 'qq',
     description: '查看或管理 QQ 机器人接入',
-    input: { hint: '[bind | status | list | approve <code> | deny <code> | allow <openid> | revoke <openid> | forget <key>]' },
+    input: { hint: '[bind | status | list | approve <code> | deny <code> | allow <openid> | revoke <openid> | allowgroup <group_openid> | revokegroup <group_openid> | forget <key>]' },
     async handler({ rawInput }) {
       const [subcommand, argument] = String(rawInput ?? '').trim().split(/\s+/u)
       const action = (subcommand ?? '').toLowerCase()
@@ -455,6 +460,7 @@ export async function apply(ctx, rawConfig) {
               client === null ? 'gateway：未连接' : `gateway：${client.state}${client.gatewaySession ? '（有会话）' : ''}`,
               `已收到 ${client?.messagesSeen ?? 0} 条，已发出 ${client?.messagesSent ?? 0} 条`,
               `白名单：${snapshot.allow.length === 0 ? '（空）' : snapshot.allow.join(', ')}${snapshot.allowFrom.includes('*') ? ' + config 全放行' : ''}`,
+              `群授权：${snapshot.allowGroups.length === 0 ? '（空）' : snapshot.allowGroups.join(', ')}${snapshot.allowGroupsFrom.includes('*') ? ' + config 全放行' : ''}`,
               `待批配对码：${snapshot.pending.length === 0 ? '（无）' : snapshot.pending.map(entry => `${entry.code}←${entry.userId}`).join(', ')}`,
               `聊天映射：${snapshot.chats.length} 个`,
               statusExtras(snapshot),
@@ -488,7 +494,9 @@ export async function apply(ctx, rawConfig) {
           if (result.ok !== true) return { kind: 'error', text: result.error }
           return {
             kind: 'success',
-            text: `已授权 ${result.userId}（${result.kind}:${result.chatId}）。它下次发言就会被正常处理。`,
+            text: result.kind === 'group'
+              ? `已授权整群 ${result.chatId}；群内成员无需逐个配对，下次 @ 机器人就会被处理。`
+              : `已授权 ${result.userId}（${result.kind}:${result.chatId}）。它下次发言就会被正常处理。`,
           }
         }
         if (action === 'deny') {
@@ -539,7 +547,19 @@ export async function apply(ctx, rawConfig) {
             ? { kind: 'success', text: `已把 ${argument} 移出白名单。` }
             : { kind: 'error', text: '该 openid 不在白名单里。' }
         }
-        return { kind: 'error', text: `未知子命令 "${action}"。用法：/qq [status | list | approve <code> | deny <code> | allow <openid> | revoke <openid>]` }
+        if (action === 'allowgroup') {
+          const added = await bridge.allowGroup(argument)
+          return added
+            ? { kind: 'success', text: `已整群授权 ${argument}；群内成员无需逐个配对。` }
+            : { kind: 'error', text: '该群已在群授权里，或参数为空。' }
+        }
+        if (action === 'revokegroup') {
+          const removed = await bridge.revokeGroup(argument)
+          return removed
+            ? { kind: 'success', text: `已取消整群授权 ${argument}。` }
+            : { kind: 'error', text: '该群不在群授权里。' }
+        }
+        return { kind: 'error', text: `未知子命令 "${action}"。用法：/qq [status | list | approve <code> | deny <code> | allow <openid> | revoke <openid> | allowgroup <group_openid> | revokegroup <group_openid>]` }
       } catch (error) {
         return { kind: 'error', text: `/qq 失败：${error instanceof Error ? error.message : String(error)}` }
       }
@@ -586,6 +606,22 @@ export async function apply(ctx, rawConfig) {
           return json({ changed: await bridge.allow(payload.userId), status: bridge.snapshot() })
         case 'revoke':
           return json({ changed: await bridge.revoke(payload.userId), status: bridge.snapshot() })
+        case 'allowGroup':
+          return json({ changed: await bridge.allowGroup(payload.groupId ?? payload.groupOpenid), status: bridge.snapshot() })
+        case 'revokeGroup':
+          return json({ changed: await bridge.revokeGroup(payload.groupId ?? payload.groupOpenid), status: bridge.snapshot() })
+        case 'allowArchiveGroup': {
+          const result = await bridge.allowArchiveGroup(payload.groupId)
+          return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)
+        }
+        case 'linkGroupPair': {
+          const result = await bridge.linkGroupPair(payload.officialChatId, payload.groupId)
+          return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)
+        }
+        case 'refreshOneBotGroups': {
+          const result = await bridge.refreshOneBotGroups()
+          return json({ result, status: bridge.snapshot() })
+        }
         case 'approve': {
           const result = await bridge.approve(payload.code)
           return result.ok === true ? json({ result, status: bridge.snapshot() }) : json({ error: result.error, status: bridge.snapshot() }, 409)

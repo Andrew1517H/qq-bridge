@@ -106,6 +106,34 @@ test('settings aliases load legacy files/keys and allow clearing ignored ids', (
   assert.equal(sanitized.message.text, 'hi')
 })
 
+test('whole-group authorization records pending groups and never requires per-member pairing', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-group-auth-'))
+  const bridge = new QqBridge({ on: () => () => {}, get: () => undefined }, {
+    dshHome: tmp, allowFrom: [], allowGroups: [], pairing: true, pairingTtlMs: 60000, pairingRateLimitMs: 0,
+    stream: { enabled: false }, onebot: { enabled: false, groups: [] },
+    permissions: { defaultTier: 'guest', tiers: {}, users: {} },
+  }, () => {})
+  await bridge.load()
+  const group = { kind: 'group', chatId: 'group-openid-1', userId: 'member-1', text: 'hello', messageId: 'm1', timestamp: Date.now() }
+  assert.equal((await bridge.handleInbound(group)).outcome, 'pairing-offered')
+  const pending = bridge.snapshot()
+  assert.equal(pending.pending.length, 1)
+  assert.equal(pending.pending[0].kind, 'group')
+  assert.equal(pending.pending[0].chatId, 'group-openid-1')
+  assert.equal(pending.seenGroups[0].chatId, 'group-openid-1')
+  assert.equal(pending.seenGroups[0].allowed, false)
+  assert.equal(pending.allowGroups.length, 0)
+  const approved = await bridge.approve(pending.pending[0].code)
+  assert.equal(approved.ok, true)
+  assert.equal(approved.kind, 'group')
+  assert.equal(bridge.isAllowed('member-2', { kind: 'group', chatId: 'group-openid-1' }), true)
+  assert.equal(bridge.isAllowed('member-2', { kind: 'group', chatId: 'group-openid-2' }), false)
+  assert.equal(bridge.snapshot().seenGroups[0].allowed, true)
+  assert.equal(await bridge.revokeGroup('group-openid-1'), true)
+  assert.equal(bridge.isAllowed('member-2', { kind: 'group', chatId: 'group-openid-1' }), false)
+  rmSync(tmp, { recursive: true, force: true })
+})
+
 test('work scope routes private by default and only explicit shared intent can write shared', () => {
   const privateDir = '/tmp/qq-scope-test/group-a'
   const shared = '/tmp/qq-scope-test/shared'

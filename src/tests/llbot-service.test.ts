@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { normalizeLlbotSettings, normalizeGroupMap, detectMessageTypes, shouldArchiveLlbotMessage, resolveLlbotGroupId, composeOfficialPrompt, LlbotService, DEFAULT_LLBOT_SETTINGS } from '../plugin/llbot-service.js'
 import { MessageArchive } from '../core/archive.js'
+import { QqBridge } from '../plugin/bridge.js'
 
 const baseSettings = (over) => normalizeLlbotSettings({ ...DEFAULT_LLBOT_SETTINGS, enabled: true, groups: ['123'], ...over }, DEFAULT_LLBOT_SETTINGS)
 const textMsg = (over = {}) => ({ groupId: '123', messageId: 'm1', userId: '42', senderName: 'Bob', segments: [{ type: 'text', text: 'hello' }], text: 'hello', media: [], ...over })
@@ -143,5 +144,43 @@ test('history query is scoped to the current mapped group, hides self/bot by def
   assert.ok(details.includes('official note') && details.includes('[官方机器人]'))
   assert.ok(String(svc.historyForOfficialChat('openid-unknown', path.join(dir, 'chat'), { action: 'list' })).includes('没有映射'))
   archive.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('OneBot discovers groups outside the archive allowlist and refreshes joined groups', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-groups-'))
+  const svc = new LlbotService({ settings: baseSettings({ groupMap: { 'openid-a': '123' } }), accessToken: 'tok' })
+  ;(svc as any).groupCachePath = path.join(dir, 'groups.json')
+  svc.recordGroupSeen({ groupId: '999', messageId: 'm1' })
+  let groups = svc.groupList()
+  assert.equal(groups.some((g) => g.groupId === '999' && g.allowed === false), true)
+  svc.adapter = { getGroupList: async () => [{ group_id: 999, group_name: 'New Group', member_count: 4, max_member_count: 500 }] }
+  const refreshed = await svc.refreshGroups()
+  assert.equal(refreshed.ok, true)
+  groups = svc.groupList()
+  const found = groups.find((g) => g.groupId === '999')
+  assert.equal(found.name, 'New Group')
+  assert.equal(found.memberCount, 4)
+  assert.equal(found.allowed, false)
+  assert.equal(found.discovered, true)
+  assert.ok(Array.isArray(svc.snapshot().groups))
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('bridge one-click actions allow archive group and link official group to receiver group', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-link-'))
+  mkdirSync(path.join(dir, 'qq-bridge'), { recursive: true })
+  const bridge = new QqBridge({ on: () => () => {}, get: () => undefined }, {
+    dshHome: dir, allowFrom: [], allowGroups: [], onebot: { enabled: false, groups: [] },
+  }, () => {})
+  await bridge.load()
+  const allowed = await bridge.allowArchiveGroup('999')
+  assert.equal(allowed.ok, true)
+  assert.deepEqual((allowed as any).settings.groups, ['999'])
+  const linked = await bridge.linkGroupPair('group-openid-1', '999')
+  assert.equal(linked.ok, true)
+  assert.equal((linked as any).settings.groupMap['group-openid-1'], '999')
+  assert.equal((linked as any).settings.groups.includes('999'), true)
+  assert.equal(bridge.isAllowed('member-1', { kind: 'group', chatId: 'group-openid-1' }), true)
   rmSync(dir, { recursive: true, force: true })
 })
