@@ -32,6 +32,7 @@ import {
 } from './qq-commands.js'
 import {
   buildTierGuard,
+  chooseWorkScope,
   describeTier,
   HIDDEN_GLOBAL_TOOLS,
   tierForChat,
@@ -62,6 +63,7 @@ import {
   STREAM_MIN_CHARS,
 } from './reply-stream.js'
 import { normalizeRelativeSubpath } from './paths.js'
+import { materializeIncomingAttachment, materializeAttachment, ensureAttachmentsReadme } from '../core/attachments.js'
 
 /** 配对码字母表（去掉了 0/O/1/I）。 */
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -248,6 +250,8 @@ export class QqBridge {
     this.lastInjectedArchiveIds = new Set()
     /** Session ids whose DSH history was compacted since the last turn; next turn re-anchors the archive window. */
     this.archiveCompacted = new Set()
+    /** Work-scope route per chat key for the current turn (private by default). */
+    this.chatScopes = new Map()
     this.sharedWorkspaceWarned = null
     /** QQ 侧命令的计数与最后一条（设置页/快照可见，用来判断命令是不是真的没被识别）。 */
     this.commandCount = 0
@@ -508,7 +512,10 @@ export class QqBridge {
     if (cleaned.length === 0) return { error: '路径为空' }
     const root = resolve(dir)
     const absolute = isAbsolute(cleaned) ? resolve(cleaned) : resolve(root, cleaned)
-    if (absolute !== root && !absolute.startsWith(root + sep)) return { error: '路径在工作区之外' }
+    const shared = this.sharedWorkspaceDir()
+    const inRoot = absolute === root || absolute.startsWith(root + sep)
+    const inShared = typeof shared === 'string' && (absolute === shared || absolute.startsWith(shared + sep))
+    if (!inRoot && !inShared) return { error: '路径在工作区之外' }
     return { path: absolute }
   }
 
@@ -676,6 +683,7 @@ export class QqBridge {
       this.report(`创建 ${key} 的工作区目录 ${dir} 失败`, error)
       return
     }
+    try { ensureAttachmentsReadme(dir) } catch { /* attachment README is best effort */ }
     const exists = async (p) => {
       try { await stat(p); return true } catch (error) {
         if (error?.code === 'ENOENT') return false
@@ -810,17 +818,20 @@ export class QqBridge {
    * @param text - 已经处理好的文本（群聊带来源前缀）。
    * @returns 内容块数组。
    */
-  async buildContent(message, text) {
+  async buildContent(message, text, options = {}) {
     const blocks = text.length > 0 ? [{ type: 'text', text }] : []
     const attachments = Array.isArray(message.attachments) ? message.attachments : []
     // 入站附件的处理结果（r26）：跟着 lastTurn 进快照，设置页才看得出
     // 「QQ 没给图」和「给了但没下来」的区别——r25 时这两种都只能靠猜。
-    const stats = { inbound: attachments.length, images: 0, skipped: 0, failed: 0 }
+    const stats = { inbound: attachments.length, images: 0, files: 0, skipped: 0, failed: 0 }
     if (attachments.length === 0 || this.config.attachments !== true) return { blocks, stats }
     const service = this.ctx.get('attachments')
     const client = this.client
-    if (service === undefined) return { blocks, stats }
-    const limits = service.imageLimits ?? {}
+    if (client === null || typeof client.download !== 'function') {
+      stats.skipped = attachments.length
+      return { blocks, stats }
+    }
+    const limits = service?.imageLimits ?? {}
     const supported = Array.isArray(limits.mediaTypes) && limits.mediaTypes.length > 0
       ? limits.mediaTypes
       : ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
@@ -829,19 +840,33 @@ export class QqBridge {
       : 4
     const inputs = []
     const skipped = []
-    for (const attachment of attachments.slice(0, maxImages)) {
+    const workspaceDir = typeof options.workspaceDir === 'string' ? options.workspaceDir : ''
+    if (workspaceDir.length > 0) ensureAttachmentsReadme(workspaceDir)
+    const timestamp = Number.isFinite(Number(message.timestamp)) ? Number(message.timestamp) : Date.now()
+    const messageId = String(message.messageId ?? `incoming-${timestamp}`)
+    const maxItems = Math.max(maxImages, 10)
+    for (const [index, attachment] of attachments.slice(0, maxItems).entries()) {
       const declared = String(attachment?.content_type ?? attachment?.contentType ?? '').toLowerCase().split(';')[0].trim()
       const url = String(attachment?.url ?? '')
-      if (url.length === 0) continue
-      if (client === null || typeof client.download !== 'function') { skipped.push(attachment); stats.skipped += 1; continue }
-      if (!declaredLooksLikeImage(declared) && guessImageMediaType(url, supported) === undefined) {
+      const fileName = String(attachment?.filename ?? '').replace(/[\\/]+/gu, '_')
+        || (declaredLooksLikeImage(declared) || guessImageMediaType(url, supported) ? `image-${index}` : `file-${index}`)
+      if (url.length === 0) {
         skipped.push(attachment)
         stats.skipped += 1
+        try {
+          materializeAttachment({ workspaceDir, kind: 'incoming', messageId, timestamp, fileName, mime: declared || null, origin: 'member', segmentIndex: index, status: 'failed' })
+        } catch { /* manifest best effort */ }
         continue
       }
       try {
-        const downloaded = await client.download(url, { maxBytes: this.config.maxImageBytes })
+        const downloaded = await client.download(url, { maxBytes: this.config.maxImageBytes ?? IMAGE_SOFT_LIMIT })
         const fromHeader = String(downloaded.contentType ?? '').toLowerCase().split(';')[0].trim()
+        const mime = fromHeader || declared || 'application/octet-stream'
+        const materialized = materializeIncomingAttachment({
+          workspaceDir, messageId, timestamp, fileName, mime, bytes: downloaded.bytes,
+          origin: 'member', segmentIndex: index,
+        })
+        const relPath = materialized?.relPath ?? null
         const mediaType = supported.includes(fromHeader)
           ? fromHeader
           : fromHeader === 'image/jpg' && supported.includes('image/jpeg')
@@ -849,32 +874,47 @@ export class QqBridge {
             : supported.includes(declared)
               ? declared
               : guessImageMediaType(url, supported)
-        if (mediaType === undefined) {
-          skipped.push(attachment)
-          stats.skipped += 1
-          continue
+        if (mediaType !== undefined) {
+          inputs.push({ data: downloaded.bytes, mediaType, name: fileName || undefined })
+        } else if (relPath) {
+          // Non-image (and unsupported image) files stay readable through the private workspace path.
+          blocks.push({ type: 'text', text: `（收到附件：${fileName}，已保存到当前工作区的 ${relPath}；类型 ${mime}，大小 ${downloaded.bytes?.byteLength ?? downloaded.bytes?.length ?? '未知'} 字节，来源/校验见 attachments/manifest.jsonl。可用普通文件工具读取；若是图片可用 read_image 查看。）` })
+          stats.files += 1
+        } else {
+          blocks.push({ type: 'text', text: `（收到附件：${fileName}（${mime}），但当前没有可用的私有工作区路径；请告诉用户附件未落盘。）` })
+          stats.files += 1
         }
-        inputs.push({ data: downloaded.bytes, mediaType, name: String(attachment?.filename ?? '') || undefined })
       } catch (error) {
         stats.failed += 1
-        this.report('下载 QQ 附件失败，这一张跳过', error)
+        try {
+          materializeAttachment({
+            workspaceDir, kind: 'incoming', messageId, timestamp, fileName,
+            mime: declared || null, origin: 'member', segmentIndex: index, status: 'failed',
+          })
+        } catch { /* manifest best effort */ }
+        blocks.push({ type: 'text', text: `（附件 ${fileName} 下载失败，已在 attachments/manifest.jsonl 标记；告诉用户这个文件没有收到。）` })
+        this.report('下载 QQ 入站附件失败，已记录并标记', error)
       }
     }
-    if (inputs.length > 0) {
+    if (inputs.length > 0 && service !== undefined) {
       try {
         const refs = await service.saveImages(inputs)
         for (const ref of refs) blocks.push({ type: 'image', attachment: ref })
         stats.images = refs.length
       } catch (error) {
         stats.failed += inputs.length
-        this.report('把 QQ 图片存成持久图片失败，这一轮只带文本', error)
+        blocks.push({ type: 'text', text: `（图片已下载到当前工作区 ${workspaceDir}/attachments/incoming/，但转成 DSH 图片附件失败；可用 read_image 读取对应路径。）` })
+        this.report('把 QQ 图片存成持久图片失败，已保留工作区落盘副本', error)
       }
+    } else if (inputs.length > 0) {
+      stats.files += inputs.length
+      blocks.push({ type: 'text', text: `（收到 ${inputs.length} 张图片，已保存到当前工作区 attachments/incoming/；图片服务不可用，请用 read_image 查看。）` })
     }
     if (skipped.length > 0) {
       const names = skipped
         .map(item => String(item?.filename ?? '') || String(item?.content_type ?? '附件'))
         .join('、')
-      blocks.push({ type: 'text', text: `（对方还发来了非图片附件：${names}。当前只能处理图片，请告知用户。）` })
+      blocks.push({ type: 'text', text: `（还有未下载的附件：${names}；已跳过或记录在 attachments/manifest.jsonl。）` })
     }
     return { blocks, stats }
   }
@@ -1037,10 +1077,12 @@ export class QqBridge {
       && presets !== undefined
       && typeof presets.mount === 'function'
     // 只有「没有预设可挂」且「这一档什么都不用强制」时，才是真的什么都不用做。
-    if (!mountable && !this.tierNeedsEnforcement(chat.tier)) return undefined
+    const shared = chat.sharedDir ?? this.sharedWorkspaceDir()
+    if (!mountable && !this.tierNeedsEnforcement(chat.tier) && shared === null && typeof this.ctx.get !== 'function') return undefined
     return async (agentCtx) => {
       if (mountable) await presets.mount(agentCtx, wanted)
       this.applyTier(agentCtx, chat)
+      this.applyHistoryTool(agentCtx, chat)
     }
   }
 
@@ -1070,17 +1112,74 @@ export class QqBridge {
    * @param chat - 租户上下文。
    */
   applyTier(agentCtx, chat) {
-    if (!this.tierNeedsEnforcement(chat.tier)) return
+    const sharedDir = chat.sharedDir ?? this.sharedWorkspaceDir()
+    if (!this.tierNeedsEnforcement(chat.tier) && sharedDir === null) return
     const tools = agentCtx.get('tools')
     if (tools === undefined || tools === null || typeof tools.guard !== 'function') {
       this.report(`无法给 QQ 聊天 ${chat.key} 应用权限档 ${chat.tierName}：这个环境没有 tools 服务，该会话的工具没有被限制`)
       return
     }
-    agentCtx.effect(() => tools.guard(buildTierGuard(chat.tier, chat.dir, chat.sharedDir ?? this.sharedWorkspaceDir())))
-    this.hideGlobalTools(agentCtx, tools, chat)
+    agentCtx.effect(() => tools.guard(buildTierGuard(chat.tier, chat.dir, sharedDir, {
+      canWriteShared: () => this.chatScopes.get(chat.key) === 'shared',
+    })))
+    if (this.tierNeedsEnforcement(chat.tier)) this.hideGlobalTools(agentCtx, tools, chat)
     if (this.tierNotices.get(chat.key) !== chat.tierName) {
       this.tierNotices.set(chat.key, chat.tierName)
       this.report(`QQ 聊天 ${chat.key} 使用权限档 ${chat.tierName}（${describeTier(chat.tier)}；工作区 ${chat.dir}${chat.sharedDir ? `；共享工作区 ${chat.sharedDir}` : ''}）`)
+    }
+  }
+
+  /**
+   * Register the per-chat history tool inside this agent's own scope. It never accepts a group id:
+   * the group is resolved from the captured chat key and only the current chat's mapped archive is queried.
+   */
+  applyHistoryTool(agentCtx, chat) {
+    const tools = agentCtx?.get?.('tools')
+    if (tools === undefined || tools === null || typeof tools.register !== 'function') return
+    try {
+      const definition = {
+        name: 'qq_history',
+        host: 'independent',
+        description: 'Read the current QQ group chat archive progressively. No group id argument (the current chat mapping is used). Actions: list (bounded filters + cursor), around (message anchor + before/after), details (messageIds), search (query plus a required narrowed scope: fromTime/toTime, senderId, types, or before/afterMessageId). Self/official-bot messages are excluded unless explicitly requested and then marked. Media paths returned are materialized into this chat workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['list', 'around', 'details', 'search'], description: 'Progressive query action.' },
+            limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Page size (default 30).' },
+            beforeMessageId: { type: 'string', description: 'Pagination cursor: older than this message id.' },
+            afterMessageId: { type: 'string', description: 'Only messages newer than this message id.' },
+            anchorMessageId: { type: 'string', description: 'Anchor for action=around.' },
+            before: { type: 'integer', minimum: 0, maximum: 50, description: 'Messages before anchor (around).' },
+            after: { type: 'integer', minimum: 0, maximum: 50, description: 'Messages after anchor (around).' },
+            messageIds: { type: 'array', items: { type: 'string' }, description: 'Message ids for action=details (max 20).' },
+            query: { type: 'string', description: 'Keyword within an already narrowed scope (search only).' },
+            senderId: { type: 'string', description: 'Filter by sender id.' },
+            fromTime: { type: 'string', description: 'Lower time bound (YYYY-MM-DD or ISO timestamp).' },
+            toTime: { type: 'string', description: 'Upper time bound (YYYY-MM-DD or ISO timestamp).' },
+            types: { type: 'array', items: { type: 'string' }, description: 'Filter content types (text/image/sticker/record/video/file/forward/other).' },
+            includeSelf: { type: 'boolean', description: 'Explicitly include messages sent by the bot/self account.' },
+            includeOfficialBot: { type: 'boolean', description: 'Explicitly include official-bot messages.' },
+          },
+          additionalProperties: false,
+        },
+        timeoutMs: 30_000,
+        isConcurrencySafe: () => true,
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: String(value) }],
+        },
+        execute: async (args = {}) => {
+          if (this.config.perChatWorkspace !== true) return '错误：未启用 perChatWorkspace，聊天隔离不足，禁用历史查询。'
+          if (this.llbot === null || typeof this.llbot.historyForOfficialChat !== 'function') return '错误：OneBot 群归档服务未启动，无法查询历史记录。'
+          const groupId = this.llbot.groupForOfficialChat?.(chat.key) ?? null
+          if (groupId === null) return '错误：当前聊天没有映射 OneBot 群归档。'
+          return this.llbot.historyForOfficialChat(chat.key, chat.dir, args)
+        },
+      }
+      const dispose = tools.register(definition)
+      agentCtx.effect(() => dispose)
+    } catch (error) {
+      this.report(`注册 ${chat.key} 的群历史查询工具失败`, error)
     }
   }
 
@@ -1387,14 +1486,17 @@ export class QqBridge {
    */
   async runTurnOnce(message, sessionId, chat) {
     try {
-      const { agent } = await this.ensureAgent(sessionId, chat ?? this.chatContext(message))
       const tenant = chat ?? this.chatContext(message)
+      const sharedDir = tenant?.sharedDir ?? this.sharedWorkspaceDir()
+      const route = chooseWorkScope(message, sharedDir)
+      this.chatScopes.set(tenant?.key ?? `${message.kind}:${message.chatId}`, route.scope)
+      const { agent } = await this.ensureAgent(sessionId, tenant)
       // 官方机器人在群里被 @ 时，如果配置了群映射，只收归档里的最近群消息会作为单独的只读上下文条目注入。
       let llbotContext = ''
       let archiveEntries = []
       let archiveGroupId = null
       if (message.kind === 'group' && this.llbot !== null) {
-        const found = this.llbot.contextForOfficialChat(message.chatId)
+        const found = this.llbot.contextForOfficialChat(message.chatId, { workspaceDir: tenant?.dir ?? '' })
         if (found !== null) {
           llbotContext = typeof found.text === 'string' ? found.text : ''
           archiveEntries = Array.isArray(found.entries) ? found.entries : []
@@ -1408,8 +1510,8 @@ export class QqBridge {
         }
       }
       // 当前用户消息只包含工作区边界与这条请求，绝不混入群聊归档正文。
-      const text = composeOfficialPrompt('', message, tenant?.dir ?? '', tenant?.sharedDir ?? '')
-      const { blocks: content, stats } = await this.buildContent(message, text)
+      const text = composeOfficialPrompt('', message, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
+      const { blocks: content, stats } = await this.buildContent(message, text, { workspaceDir: tenant?.dir ?? '', chatKey: tenant?.key ?? '' })
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
       this.streaming.set(sessionId, createTurnStreamState(message))
@@ -1497,13 +1599,9 @@ export class QqBridge {
           source: {
             kind: 'qq-group-archive',
             form: 'recall',
-            groupId: entry.groupId ?? archiveGroupId,
             messageId: entry.messageId ?? null,
             seq: entry.seq ?? null,
             timestamp: entry.timestamp ?? null,
-            senderId: entry.userId ?? null,
-            senderName: entry.senderName ?? null,
-            types: Array.isArray(entry.types) ? entry.types : [],
           },
         })
         injected += 1

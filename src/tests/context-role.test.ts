@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { MessageArchive } from '../core/archive.js'
@@ -31,7 +31,7 @@ test('archive entries are independent read-only blocks with metadata and safe me
   assert.equal(remote.includes('example.test'), false)
 })
 
-test('context builder keeps per-message entries within limit/maxChars and preserves markers', () => {
+test('context builder keeps compact per-message entries within limit/maxChars and explains read-only bounds once in the prompt', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-ctx-'))
   const archive = new MessageArchive(path.join(dir, 'db.sqlite'))
   for (let i = 0; i < 40; i++) {
@@ -41,8 +41,9 @@ test('context builder keeps per-message entries within limit/maxChars and preser
   const built = manager.build('123')
   assert.ok(built.text.length <= 1500)
   assert.ok(built.entries.length > 0 && built.entries.length <= 10)
-  assert.ok(built.entries.every((entry) => entry.text.includes(ARCHIVE_READ_ONLY_MARKER)))
-  assert.ok(built.text.includes(ARCHIVE_READ_ONLY_MARKER))
+  assert.ok(built.entries.every((entry) => !entry.text.includes(ARCHIVE_READ_ONLY_MARKER)))
+  assert.ok(built.entries.every((entry) => /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]/u.test(entry.text)))
+  assert.equal(built.text.includes(ARCHIVE_READ_ONLY_MARKER), false)
   assert.equal(built.truncated, true)
   assert.ok(built.omittedCount > 0)
   assert.equal(built.entries.length, built.messages.length)
@@ -80,7 +81,7 @@ test('runTurnOnce injects each archive entry separately with a non-user source a
   const fakeAgent = { inject: (m) => seen.push({ type: 'inject', m }), followup: (m) => seen.push({ type: 'followup', m }) }
   bridge.ensureAgent = async () => ({ agent: fakeAgent })
   let builtPrompt = ''
-  bridge.buildContent = async (_message, prompt) => { builtPrompt = prompt; return { blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, skipped: 0, failed: 0 } } }
+  bridge.buildContent = async (_message, prompt) => { builtPrompt = prompt; return { blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } } }
   bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
   const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '当前请求' }
   await bridge.runTurnOnce(message, 'session-a', { key: 'group:openid-a', dir: '/tmp/chat-a', sharedDir: '/tmp/shared-a', tierName: 'guest', tier: {}, preset: null })
@@ -133,7 +134,7 @@ test('archive context injection is incremental per session and re-anchors after 
   ;(bridge as any).llbot = { contextForOfficialChat: () => ({ groupId: '123', text: '', messages: current.length, entries: current, truncated: false }) }
   bridge.observeReplies()
   bridge.ensureAgent = async () => ({ agent })
-  bridge.buildContent = async () => ({ blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, skipped: 0, failed: 0 } })
+  bridge.buildContent = async () => ({ blocks: [{ type: 'text', text: 'request' }], stats: { inbound: 0, images: 0, files: 0, skipped: 0, failed: 0 } })
   bridge.waitForTurnEnd = async () => ({ settled: 'turn-end', reason: { kind: 'completed' } })
   const message = { kind: 'group', chatId: 'openid-a', userId: '42', text: '当前请求' }
   const chat = { key: 'group:openid-a', dir: path.join(dir, 'chat'), sharedDir: null, tierName: 'guest', tier: {}, preset: null }
@@ -201,5 +202,34 @@ test('attachSessionToWorkspace adds the shared workspace to the workspace defaul
   assert.deepEqual(env.resources.map((resource) => resource.path), [work, realpathSync(shared)])
   assert.equal(await bridge.attachSessionToWorkspace('s1', 'group:abc', work), true)
   assert.equal(setCalls, 1)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('injected context defaults to a bounded 50-member seed, excludes self/bot, and materializes archive media privately', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-seed-'))
+  const archive = new MessageArchive(path.join(dir, 'db.sqlite'))
+  const mediaDir = path.join(dir, 'media')
+  mkdirSync(mediaDir, { recursive: true })
+  const source = path.join(mediaDir, 'a.png')
+  writeFileSync(source, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]))
+  for (let i = 0; i < 60; i++) {
+    archive.insertMessage({ kind: 'group', groupId: '123', messageId: `m${i}`, userId: '42', senderName: 'Bob', timestamp: 1700000000000 + i * 1000, origin: 'member', segments: [{ type: 'text', text: `消息${i}` }] } as any)
+  }
+  archive.insertMessage({ kind: 'group', groupId: '123', messageId: 'self1', userId: '100', senderName: 'self', timestamp: 1700000100000, origin: 'self', segments: [{ type: 'text', text: '自己发的' }] } as any)
+  archive.insertMessage({ kind: 'group', groupId: '123', messageId: 'bot1', userId: '200', senderName: 'official', timestamp: 1700000101000, origin: 'official-bot', segments: [{ type: 'text', text: '机器人发的' }] } as any)
+  archive.insertMessage({ kind: 'group', groupId: '123', messageId: 'media1', userId: '42', senderName: 'Bob', timestamp: 1700000102000, origin: 'member', segments: [{ type: 'text', text: '看图' }, { type: 'image', media: { kind: 'image', status: 'stored', path: source, mime: 'image/png', fileName: 'a.png' } }] } as any)
+  const chatDir = path.join(dir, 'chat')
+  const manager = new GroupContextManager(archive)
+  const built = manager.build('123', { workspaceDir: chatDir })
+  assert.equal(built.entries.length, 50)
+  assert.equal(built.entries.some((entry) => entry.messageId === 'self1' || entry.messageId === 'bot1'), false)
+  assert.ok(built.entries.every((entry) => !entry.text.includes(ARCHIVE_READ_ONLY_MARKER)))
+  assert.ok(built.text.includes('attachments/archive/'))
+  assert.ok(existsSync(path.join(chatDir, 'attachments', 'manifest.jsonl')))
+  assert.ok(built.images.length === 1 && built.images[0].path.startsWith('attachments/archive/'))
+  const withSelf = manager.build('123', { workspaceDir: chatDir, origins: ['member', 'self', 'official-bot'] })
+  assert.ok(withSelf.entries.some((entry) => entry.messageId === 'self1' && entry.text.includes('[自己]')))
+  assert.ok(withSelf.entries.some((entry) => entry.messageId === 'bot1' && entry.text.includes('[官方机器人]')))
+  archive.close()
   rmSync(dir, { recursive: true, force: true })
 })

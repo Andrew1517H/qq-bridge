@@ -173,7 +173,10 @@ export function normalizeGroupMessage(event: OneBotMessageEvent): NormalizedGrou
   })
   const timeSec = num(event.time)
   const sender = event.sender ?? {}
-  const userId = str(sender.user_id) ?? str(event.user_id) ?? '0'
+  const selfId = str(event.self_id)
+  let userId = str(sender.user_id) ?? str(event.user_id) ?? '0'
+  if (event.post_type === 'message_sent' && userId === '0' && selfId) userId = selfId
+  const selfEvent = event.post_type === 'message_sent' || (selfId !== undefined && userId === selfId)
   return {
     kind: 'group',
     groupId,
@@ -183,9 +186,25 @@ export function normalizeGroupMessage(event: OneBotMessageEvent): NormalizedGrou
     senderName: str(sender.card) || str(sender.nickname) || undefined,
     timestamp: timeSec ? Math.round(timeSec * 1000) : Date.now(),
     segments,
-    selfId: str(event.self_id),
+    selfId,
+    // Translation layer for NowLuma/OneBot: the archive still stores these, marked by origin.
+    origin: selfEvent ? 'self' : 'member',
     raw: event,
   }
+}
+
+/**
+ * Reclassify a normalized message using configured bot ids and the account's self id.
+ * Kept separate from the raw translation so one service can identify the official bot account.
+ */
+export function classifyMessageOrigin(message: NormalizedGroupMessage, officialBotIds: Iterable<string> = [], selfIds: Iterable<string> = []): NormalizedGroupMessage['origin'] {
+  const userId = String(message.userId ?? '')
+  const bots = new Set(Array.from(officialBotIds, id => String(id ?? '').trim()).filter(Boolean))
+  const selfs = new Set([...(message.selfId ? [String(message.selfId)] : []), ...Array.from(selfIds, id => String(id ?? '').trim())].filter(Boolean))
+  // Explicit official-bot configuration wins over self classification when the ids overlap.
+  if (bots.has(userId)) return 'official-bot'
+  if (message.origin === 'self' || selfs.has(userId) || (message.raw as { post_type?: string } | undefined)?.post_type === 'message_sent') return 'self'
+  return message.origin === 'official-bot' ? 'official-bot' : 'member'
 }
 
 /** Extract downloadable HTTP(S) URL for media segments. Local paths / file: URLs are never returned. */

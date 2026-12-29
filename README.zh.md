@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 52 个 node:test 用例
+npm test            # 构建 + 57 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```
@@ -52,21 +52,21 @@ const adapter = createOneBotArchiveAdapter({
 adapter.start((err) => console.error('ingest failed', err))
 adapter.onNewMessage(async (message) => {
   if (!message) return
-  const ctx = adapter.buildContext(message.groupId, { limit: 30, maxChars: 12000 })
-  // ctx.entries: 每条归档消息一个独立只读上下文条目
+  const ctx = adapter.buildContext(message.groupId, { limit: 50, maxChars: 12000 })
+  // ctx.entries: 每条归档消息一个独立、紧凑的只读上下文条目（默认最近 50 条种子窗口）
   // ctx.images: [{ messageId, path, mime, sha256, summary }]，全部本地文件
 })
 ```
 
-数据模型：`messages` 表（群号 + 消息 ID 唯一；含 seq、发送者、时间、文本、段 JSON、回复目标/快照、原始事件）；`media` 表（段序号、类型、魔数 MIME、字节数、尺寸、sha256、本地路径、状态）。文件位于 `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`，相同内容共享。旧包导出 `qq-bridge/llbot` 与 `LlbotAdapter` 名称继续可用。
+数据模型：`messages` 表（群号 + 消息 ID 唯一；含 seq、发送者、时间、文本、段 JSON、回复目标/快照、原始事件、来源标记 origin=member/self/official-bot）；`media` 表（段序号、类型、魔数 MIME、字节数、尺寸、sha256、本地路径、状态）。文件位于 `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`，相同内容共享。旧包导出 `qq-bridge/llbot` 与 `LlbotAdapter` 名称继续可用；旧库首次打开时自动补 origin 列。
 
 ## DSH 插件
 
 见 [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md)。编译入口是 `dist/plugin/index.js`；`cordis.patch.yml`、`locale/`、`icon.svg` 随包放在根目录。
 
-OneBot 群归档**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填 OneBot 地址、token、允许归档的群/用户、忽略发送者 ID（QQ uid/openid/UIN，绝不按昵称）、触发词与消息类型；群映射每行填 `官方群 openid=OneBot 数字群号`。官方机器人在映射群被 @ 时，新归档消息逐条作为独立只读上下文条目（`agent.inject`，非 user source）按会话游标增量注入，唯一真实用户消息是当前请求；回复仍走官方机器人 API。
+OneBot 群归档**只收不发**：在 **设置 → QQ 接入 → OneBot 群归档** 填 OneBot 地址、token、允许归档的群/用户、噪音忽略 ID、官方机器人账号 `officialBotIds`、触发词与消息类型；群映射每行填 `官方群 openid=OneBot 数字群号`。NowLuma/OneBot 原始群事件经统一翻译层归一化并保留 raw；self（NowLuma 自身/message_sent）与官方机器人消息**仍归档并标记**，默认不注入。官方机器人在映射群被 @ 时，新归档消息逐条作为独立只读上下文条目（`agent.inject`，非 user source）按会话游标增量注入：新会话/换代/压缩重锚最多 50 条的种子窗口，之后只注入游标后的新消息；条目紧凑渲染（`[时间] 昵称 (#ID): 正文`、`↪` 引用、`[图片 相对路径]`），只读/字段语义由提示词和工作区说明统一解释，source 只留 kind/messageId/seq 等定位字段。唯一真实用户消息是当前请求；回复仍走官方机器人 API。
 
-每个群/私聊有独立工作区（`perChatWorkspace`）与 DSH 会话：新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立的 `people.md`、`records/`、`chat-history/`。映射群的 OneBot 归档导出到 `chat-history/onebot/group-<id>.md`（旧配置键 `llbot.historyLimit`，默认 500）。可选的 `sharedWorkspacePath` 增加一个跨群共享目录（明确不是私密内容；校验后保证不与 `workspaceRoot` 或 `dshHome` 重叠），并自动挂进每个 QQ 工作区的 DSH environment。出站支持 Markdown、图片、普通文件、MP4 视频和 SILK 语音，用 `[[img: 路径]]` 或 `[[file: 路径]]` 标记，每轮最多 5 个。`sessionTurnLimit` 默认 50：完成 50 轮自动换代，旧会话日志保留，可用 `session_search` 在当前工作区按 cwd 隔离搜索。
+每个群/私聊有独立工作区（`perChatWorkspace`）与 DSH 会话：新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立的 `people.md`、`records/`、`chat-history/`、`attachments/`。映射群的 OneBot 归档导出到 `chat-history/onebot/group-<id>.md`（旧配置键 `llbot.historyLimit`，默认 500）。收到的图片/文件都下载到当前聊天私有工作区（`attachments/incoming/`；归档媒体按需物化到 `attachments/archive/`），manifest 记录来源/消息ID/文件名/MIME/大小/SHA-256/状态和 self/官方机器人标记；附件绝不写入共享区。模型用 `qq_history` 只读工具递进查询**当前聊天映射的群数据库**（list/around/details/search；search 必须缩小时间/发送者/类型/锚点范围，不做全库全文扫描；默认不含 self/官方机器人，显式包含时标注 `[自己]`/`[官方机器人]`；不接受群号参数，不查询共享区或其他群）。可选的 `sharedWorkspacePath` 是跨群共享的**可写**任务/素材工作区（明确不是私密内容；校验后不与 `workspaceRoot` 或 `dshHome` 重叠），自动挂进每个 QQ 工作区的 DSH environment；每轮路由默认 `private`（共享区只读参考，写共享被 guard 拒绝），仅明确跨群/共享需求才 `shared`；群聊/聊天记录/people.md/records/attachments/隐私数据永不写共享区。出站支持 Markdown、图片、普通文件、MP4 视频和 SILK 语音，用 `[[img: 路径]]` 或 `[[file: 路径]]` 标记，每轮最多 5 个。`sessionTurnLimit` 默认 50：完成 50 轮自动换代，旧会话日志保留，可用 `session_search` 在当前工作区按 cwd 隔离搜索。
 
 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不把多个 attempt 拼接；只有已确认的、单 attempt、无工具调用、且回合已跑满 `stream.firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，其余情况一次性发送最终回复。
 

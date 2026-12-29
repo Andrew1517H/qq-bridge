@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveSharedWorkspace, buildTierGuard, findEscapingPath } from '../plugin/tenancy.js'
+import { resolveSharedWorkspace, buildTierGuard, findEscapingPath, chooseWorkScope } from '../plugin/tenancy.js'
 import { QqBridge } from '../plugin/bridge.js'
 import { normalizeOneBotSettings, shouldArchiveOneBotMessage, sanitizeArchiveMessage, DEFAULT_ONEBOT_SETTINGS } from '../plugin/llbot-service.js'
 import { stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
@@ -60,14 +60,22 @@ test('tier guard allows private workspace and shared workspace, rejects other ch
 })
 
 test('archive ignore rules use configured ids, not nicknames, and strip leading bot @ mentions', () => {
-  const botText = msg({ userId: '10001', senderName: 'Bob', segments: [{ type: 'text', text: 'bot output' }], text: 'bot output' })
+  const botText = msg({ userId: '10001', selfId: '99999', senderName: 'Bob', segments: [{ type: 'text', text: 'bot output' }], text: 'bot output' })
   assert.equal(shouldArchiveOneBotMessage(botText, settings()).reason, 'ignored-sender')
   const sameNickDifferentId = msg({ userId: '99999', senderName: '官方机器人', segments: [{ type: 'text', text: 'hi' }], text: 'hi' })
   assert.equal(shouldArchiveOneBotMessage(sameNickDifferentId, settings()).archive, true)
   const selfMsg = msg({ userId: '42', selfId: '42', segments: [{ type: 'text', text: 'self' }], text: 'self' })
-  assert.equal(shouldArchiveOneBotMessage(selfMsg, settings()).reason, 'ignored-sender')
+  const selfDecision = shouldArchiveOneBotMessage(selfMsg, settings())
+  assert.equal(selfDecision.archive, true)
+  assert.equal(selfDecision.message.origin, 'self')
   const sent = msg({ userId: '42', selfId: '10001', raw: { post_type: 'message_sent' }, segments: [{ type: 'text', text: 'sent' }], text: 'sent' })
-  assert.equal(shouldArchiveOneBotMessage(sent, settings()).reason, 'self-message')
+  const sentDecision = shouldArchiveOneBotMessage(sent, settings())
+  assert.equal(sentDecision.archive, true)
+  assert.equal(sentDecision.message.origin, 'self')
+  const official = msg({ userId: '10001', selfId: '99999', segments: [{ type: 'text', text: 'official reply' }], text: 'official reply' })
+  const officialDecision = shouldArchiveOneBotMessage(official, settings({ officialBotIds: ['10001'] }))
+  assert.equal(officialDecision.archive, true)
+  assert.equal(officialDecision.message.origin, 'official-bot')
   const pureAt = msg({ segments: [{ type: 'at', qq: '10001' }, { type: 'text', text: '   ' }], text: '' })
   const pureDecision = shouldArchiveOneBotMessage(pureAt, settings())
   assert.equal(pureDecision.archive, false)
@@ -96,4 +104,24 @@ test('settings aliases load legacy files/keys and allow clearing ignored ids', (
   assert.equal(noIgnoreSelf.ignoreSelf, false)
   const sanitized = sanitizeArchiveMessage(msg({ segments: [{ type: 'at', qq: '10001' }, { type: 'text', text: ' hi' }], text: '' }), cleared)
   assert.equal(sanitized.message.text, 'hi')
+})
+
+test('work scope routes private by default and only explicit shared intent can write shared', () => {
+  const privateDir = '/tmp/qq-scope-test/group-a'
+  const shared = '/tmp/qq-scope-test/shared'
+  assert.equal(chooseWorkScope({ text: '帮我看今天群聊' }, shared).scope, 'private')
+  assert.equal(chooseWorkScope({ text: '把这个整理到共享区，供其他群使用' }, shared).scope, 'shared')
+  assert.equal(chooseWorkScope({ text: '不要放到共享区' }, shared).scope, 'private')
+  assert.equal(chooseWorkScope({ text: '写代码' }, null).scope, 'private')
+  const tier = { name: 'guest', paths: 'workspace', allow: null, deny: [] }
+  const privateRoute = buildTierGuard(tier, privateDir, shared, { canWriteShared: () => false })
+  assert.equal(privateRoute({ name: 'read', arguments: { path: path.join(shared, 'common.md') } }), undefined)
+  assert.ok(String(privateRoute({ name: 'write', arguments: { file_path: path.join(shared, 'out.md'), content: 'x' } })).includes('只能只读参考'))
+  const sharedRoute = buildTierGuard(tier, privateDir, shared, { canWriteShared: () => true })
+  assert.equal(sharedRoute({ name: 'write', arguments: { file_path: path.join(shared, 'out.md'), content: 'x' } }), undefined)
+  assert.ok(String(sharedRoute({ name: 'write', arguments: { file_path: path.join(shared, 'people.md'), content: 'x' } })).includes('隐私'))
+  assert.ok(String(sharedRoute({ name: 'write', arguments: { file_path: path.join(shared, 'records', 'note.md'), content: 'x' } })).includes('隐私'))
+  const owner = { name: 'owner', paths: 'anywhere', allow: null, deny: [] }
+  const ownerPrivate = buildTierGuard(owner, privateDir, shared, { canWriteShared: () => false })
+  assert.ok(String(ownerPrivate({ name: 'write', arguments: { file_path: path.join(shared, 'out.md'), content: 'x' } })).includes('只能只读参考'))
 })
