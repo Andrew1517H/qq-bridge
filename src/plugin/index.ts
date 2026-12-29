@@ -761,7 +761,7 @@ function statusExtras(snapshot) {
   }
   const onebot = snapshot.onebot ?? snapshot.llbot
   if (onebot?.enabled === true) {
-    lines.push(`OneBot 群归档（默认只收不发；关键词唤醒 ${onebot.stats?.relayed ?? 0} / 失败 ${onebot.stats?.relayFailed ?? 0}）：${onebot.running ? '运行中' : '未运行'}${onebot.selfId ? `（QQ ${onebot.selfId}）` : ''}；已归档 ${onebot.stats?.archived ?? 0}，跳过 ${onebot.stats?.skipped ?? 0}${onebot.lastRelayError ? `；最近唤醒错误：${onebot.lastRelayError}` : ''}${onebot.lastError ? `；最近错误：${onebot.lastError}` : ''}`)
+    lines.push(`OneBot 群归档（默认只收不发；关键词唤醒 ${onebot.stats?.relayed ?? 0} / 失败 ${onebot.stats?.relayFailed ?? 0} / 待补发 ${onebot.pendingRelays ?? 0}）：${onebot.running ? '运行中' : '未运行'}${onebot.selfId ? `（QQ ${onebot.selfId}）` : ''}；已归档 ${onebot.stats?.archived ?? 0}，跳过 ${onebot.stats?.skipped ?? 0}${onebot.lastRelayError ? `；最近唤醒错误：${onebot.lastRelayError}` : ''}${onebot.lastError ? `；最近错误：${onebot.lastError}` : ''}`)
   }
   if (snapshot.lastError !== null) lines.push(`最近错误：${snapshot.lastError}`)
   if (snapshot.queueDepth > 0) lines.push(`排队中：${snapshot.queueDepth} 条`)

@@ -355,7 +355,6 @@ export class QqBridge {
    * 唤醒消息由接收端账号发出，无法知道原发送者的官方 openid，因此只按群授权判定。
    */
   isKeywordRelayGroup(groupId) {
-    if (this.client === null || this.client === undefined) return false
     const value = String(groupId ?? '').trim()
     if (value.length === 0) return false
     const allowAllUsers = Array.isArray(this.config.allowFrom) && this.config.allowFrom.includes('*')
@@ -364,6 +363,12 @@ export class QqBridge {
       if (allowAllUsers || this.isGroupAllowed(chatId)) return true
     }
     return false
+  }
+
+  /** Official bot gateway is connected and can receive the receiver-sent wake message. */
+  isOfficialBotConnected() {
+    if (this.client === null || this.client === undefined) return false
+    try { return this.client.snapshot()?.state === 'connected' } catch { return false }
   }
 
   isAllowed(userId, message = null) {
@@ -2044,6 +2049,9 @@ export class QqBridge {
       },
       onStatus: (snapshot) => {
         if (snapshot.lastError !== null) this.lastError = snapshot.lastError
+        if (snapshot.state === 'connected') {
+          this.llbot?.flushPendingRelays?.().catch((error) => this.report('发送 OneBot 关键词唤醒队列失败', error))
+        }
       },
     })
     await this.client.start()
@@ -2129,6 +2137,7 @@ export class QqBridge {
       chatHistoryDir: this.config.chatHistoryDir,
       dshHome: this.config.dshHome,
       canRelayGroup: (groupId) => this.isKeywordRelayGroup(groupId),
+      canRelayNow: () => this.isOfficialBotConnected(),
     })
     this.llbot = service
     const started = await service.start(this.config.dshHome)
@@ -2138,6 +2147,8 @@ export class QqBridge {
       return { ok: false, error: this.lastError }
     }
     if (service.selfId) this.llbotLastSelfId = service.selfId
+    // If the official bot connected while OneBot was starting or settings were saved, flush the durable queue now.
+    try { await service.flushPendingRelays() } catch (error) { this.report('发送 OneBot 关键词唤醒队列失败', error) }
     return { ok: true }
   }
 
@@ -2172,6 +2183,8 @@ export class QqBridge {
       lastError: this.lastError,
       lastRelayError: null,
       lastEvent: null,
+      pendingRelays: 0,
+      lastCatchUp: null,
       lastContext: this.lastLlbotContext,
       dataDir: null,
     }

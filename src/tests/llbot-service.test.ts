@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { normalizeLlbotSettings, normalizeGroupMap, detectMessageTypes, shouldArchiveLlbotMessage, resolveLlbotGroupId, composeOfficialPrompt, LlbotService, DEFAULT_LLBOT_SETTINGS } from '../plugin/llbot-service.js'
 import { MessageArchive } from '../core/archive.js'
 import { QqBridge } from '../plugin/bridge.js'
+import { LlbotAdapter } from '../adapters/llbot/adapter.js'
+import { OneBotClient } from '../adapters/onebot/client.js'
 
 const baseSettings = (over) => normalizeLlbotSettings({ ...DEFAULT_LLBOT_SETTINGS, enabled: true, groups: ['123'], ...over }, DEFAULT_LLBOT_SETTINGS)
 const textMsg = (over = {}) => ({ groupId: '123', messageId: 'm1', userId: '42', senderName: 'Bob', segments: [{ type: 'text', text: 'hello' }], text: 'hello', media: [], ...over })
@@ -458,5 +460,197 @@ test('bridge one-click actions allow archive group and link official group to re
   }, undefined)
   assert.equal(savedRegex.ok, true)
   assert.match(savedRegex.warning, /正则表达式无效/u)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('OneBot history request uses NowLuma message_id paging and reverse_order', async () => {
+  let captured = null
+  const client = new OneBotClient({
+    apiBase: 'http://example.test',
+    accessToken: 'tok',
+    fetchImpl: async (url, init) => {
+      captured = { url, body: JSON.parse(String(init?.body ?? '{}')) }
+      return new Response(JSON.stringify({ status: 'ok', retcode: 0, data: { messages: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  const result = await client.getGroupMsgHistory('123', { messageId: '456', count: 2, reverseOrder: true })
+  assert.deepEqual(captured, {
+    url: 'http://example.test/get_group_msg_history',
+    body: { group_id: 123, count: 2, reverse_order: true, message_id: 456 },
+  })
+  assert.deepEqual(result, { messages: [] })
+})
+
+test('keyword relay persists queued wakes and flushes them after the official bot is ready', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-relay-queue-'))
+  const dataDir = path.join(dir, 'onebot')
+  mkdirSync(dataDir, { recursive: true })
+  const archive = new MessageArchive(path.join(dataDir, 'messages.sqlite'))
+  const settings = baseSettings({
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 0 },
+  })
+  const archived = {
+    kind: 'group', groupId: '123', messageId: 'q1', seq: 'q1', userId: '42', senderName: 'Bob',
+    timestamp: 1798520000000, segments: [{ type: 'text', text: '奶蛙 在吗' }], text: '奶蛙 在吗', origin: 'member',
+  }
+  archive.insertMessage(archived as any)
+  const message = { ...archived }
+  const svc1 = new LlbotService({
+    settings, accessToken: 'tok', dshHome: dir, archiveDir: dataDir, archiveDirExplicit: true, canRelayNow: () => false,
+  })
+  svc1.adapter = { archive, client: { call: async () => { throw new Error('must wait for the official bot') } } }
+  svc1.canRelayGroup = () => true
+  const queued = await svc1.maybeRelayKeyword(message as any)
+  assert.equal(queued.reason, 'queued')
+  assert.equal(svc1.snapshot().pendingRelays, 1)
+  const queuePath = path.join(dataDir, 'keyword-relay-queue.json')
+  assert.equal(existsSync(queuePath), true)
+  assert.equal(JSON.parse(readFileSync(queuePath, 'utf8')).items.length, 1)
+
+  const sends = []
+  const svc2 = new LlbotService({
+    settings, accessToken: 'tok', dshHome: dir, archiveDir: dataDir, archiveDirExplicit: true, canRelayNow: () => true,
+  })
+  svc2.adapter = {
+    archive,
+    client: { call: async (action, params) => { sends.push({ action, params }); return { message_id: 77 } } },
+  }
+  svc2.canRelayGroup = () => true
+  assert.equal(svc2.snapshot().pendingRelays, 1)
+  const flushed = await svc2.flushPendingRelays()
+  assert.equal(flushed.relayed, 1)
+  assert.equal(svc2.snapshot().stats.relayed, 1)
+  assert.equal(svc2.snapshot().pendingRelays, 0)
+  assert.equal(sends.length, 1)
+  assert.equal(sends[0].action, 'send_group_msg')
+  assert.equal(sends[0].params.group_id, 123)
+  assert.deepEqual(sends[0].params.message[0], { type: 'at', data: { qq: '90001' } })
+  assert.match(sends[0].params.message[1].data.text, /请回复关键词消息（Bob）：奶蛙 在吗/u)
+  assert.equal(JSON.parse(readFileSync(queuePath, 'utf8')).items.length, 0)
+  assert.equal((await svc2.flushPendingRelays()).relayed, 0)
+  archive.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('failed keyword wake stays queued and retries without duplicating', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-relay-retry-'))
+  const dataDir = path.join(dir, 'onebot')
+  mkdirSync(dataDir, { recursive: true })
+  const archive = new MessageArchive(path.join(dataDir, 'messages.sqlite'))
+  const settings = baseSettings({
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 0 },
+  })
+  const archived = {
+    kind: 'group', groupId: '123', messageId: 'q2', seq: 'q2', userId: '42', senderName: 'Bob',
+    timestamp: 1798520000000, segments: [{ type: 'text', text: '奶蛙 在吗' }], text: '奶蛙 在吗', origin: 'member',
+  }
+  archive.insertMessage(archived as any)
+  let attempts = 0
+  const svc = new LlbotService({
+    settings, accessToken: 'tok', dshHome: dir, archiveDir: dataDir, archiveDirExplicit: true, canRelayNow: () => true,
+  })
+  svc.adapter = {
+    archive,
+    client: { call: async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('receiver offline')
+      return { message_id: 88 }
+    } },
+  }
+  svc.canRelayGroup = () => true
+  const first = await svc.maybeRelayKeyword({ ...archived } as any)
+  assert.equal(first.reason, 'send-failed')
+  assert.equal(svc.snapshot().stats.relayFailed, 1)
+  assert.equal(svc.snapshot().pendingRelays, 1)
+  svc.clearRelayRetryTimer()
+  const flushed = await svc.flushPendingRelays()
+  assert.equal(flushed.relayed, 1)
+  assert.equal(attempts, 2)
+  assert.equal(svc.snapshot().stats.relayed, 1)
+  assert.equal(svc.snapshot().pendingRelays, 0)
+  svc.stop()
+  archive.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('startup catch-up pages history, skips old/duplicate rows and queues keyword wakes once', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-catchup-'))
+  const dataDir = path.join(dir, 'onebot')
+  mkdirSync(dataDir, { recursive: true })
+  const settings = baseSettings({
+    groups: ['123'],
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 0 },
+  })
+  const adapter = new LlbotAdapter({
+    apiBase: 'http://example.test', accessToken: 'tok',
+    dbPath: path.join(dataDir, 'messages.sqlite'), mediaDir: path.join(dataDir, 'media'),
+  })
+  adapter.selfId = '10001'
+  adapter.archive.insertMessage({
+    kind: 'group', groupId: '123', messageId: 'm0', seq: '10', userId: '42', senderName: 'Bob',
+    timestamp: 1798520000000, segments: [{ type: 'text', text: 'baseline' }], text: 'baseline', origin: 'member',
+  } as any)
+  const event = (id, time, text, userId = '42') => ({
+    time, message_type: 'group', message_id: id, message_seq: id, group_id: 123,
+    user_id: Number(userId), sender: { user_id: Number(userId), nickname: 'Bob' },
+    message: [{ type: 'text', data: { text } }],
+  })
+  const historyCalls = []
+  const sends = []
+  const history = {
+    m0: event('m0', 1798520000, 'baseline'),
+    m1: event('m1', 1798520001, '奶蛙 在吗'),
+    m2: event('m2', 1798520002, '普通消息'),
+  }
+  ;(adapter as any).client = {
+    getGroupMsgHistory: async (groupId, options) => {
+      historyCalls.push({ groupId, options: { ...options } })
+      if (options.reverseOrder === true) return { messages: [history.m0, history.m1] }
+      return { messages: [history.m1, history.m2] }
+    },
+    call: async (action, params) => { sends.push({ action, params }); return { message_id: 99 } },
+    stop: () => {},
+  }
+  const svc = new LlbotService({
+    settings, accessToken: 'tok', dshHome: dir, archiveDir: dataDir, archiveDirExplicit: true,
+    canRelayGroup: () => true, canRelayNow: () => false,
+  })
+  svc.selfId = '10001'
+  svc.adapter = adapter
+  const queuedIds = []
+  adapter.onNewMessage((message) => {
+    if (!message) return
+    queuedIds.push(message.messageId)
+    void svc.maybeRelayKeyword(message).catch(() => {})
+  })
+  const summary = await svc.catchUpRecentHistory({ count: 2 })
+  assert.deepEqual(summary, {
+    groups: 1, fetched: 4, archived: 2, skippedOld: 0, skippedNoBaseline: 0, errors: 0, pages: 2,
+  })
+  assert.equal(historyCalls.length, 2)
+  assert.deepEqual(historyCalls[0].options, { count: 2, reverseOrder: false })
+  assert.deepEqual(historyCalls[1].options, { count: 2, reverseOrder: true, messageId: 'm1' })
+  assert.ok(adapter.archive.getMessageById('123', 'm1'))
+  assert.ok(adapter.archive.getMessageById('123', 'm2'))
+  assert.deepEqual(queuedIds, ['m1', 'm2'])
+  assert.equal(svc.snapshot().pendingRelays, 1)
+  assert.equal(sends.length, 0)
+  svc.canRelayNow = () => true
+  const flushed = await svc.flushPendingRelays()
+  assert.equal(flushed.relayed, 1)
+  assert.equal(sends.length, 1)
+  assert.equal(sends[0].params.group_id, 123)
+  assert.match(sends[0].params.message[1].data.text, /奶蛙 在吗/u)
+  assert.equal(svc.snapshot().pendingRelays, 0)
+  adapter.close()
   rmSync(dir, { recursive: true, force: true })
 })
