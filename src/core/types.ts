@@ -2,6 +2,9 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [key:
 
 export type MediaKind = 'image' | 'sticker' | 'market_face' | 'record' | 'video' | 'file' | 'other'
 
+/** Who wrote an archived group message. Self and official-bot messages are stored but not injected by default. */
+export type MessageOrigin = 'member' | 'self' | 'official-bot'
+
 export interface StoredMedia {
   kind: MediaKind
   fileName?: string
@@ -11,6 +14,8 @@ export interface StoredMedia {
   height?: number
   sha256?: string
   path?: string
+  /** Workspace-relative readable copy (e.g. attachments/archive/2026-12-29/<id>-<name>). */
+  workspacePath?: string
   sourceUrl?: string
   status: 'stored' | 'remote-only' | 'failed'
   error?: string
@@ -63,6 +68,8 @@ export interface NormalizedGroupMessage {
   segments: MessageSegment[]
   text?: string
   selfId?: string
+  /** Translation-layer marker; defaults to member when omitted. */
+  origin?: MessageOrigin
   raw?: unknown
 }
 
@@ -81,6 +88,7 @@ export interface StoredMessage {
   messageId: string
   seq?: string
   userId: string
+  origin?: MessageOrigin
   senderName?: string
   timestamp: number
   segments: MessageSegment[]
@@ -121,6 +129,7 @@ export interface GroupContextEntry {
   timestamp: number
   userId: string
   senderName?: string
+  origin?: MessageOrigin
   types: string[]
   /** Rendered independent context block (includes the read-only marker and metadata). */
   text: string

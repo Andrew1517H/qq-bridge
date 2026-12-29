@@ -7,13 +7,13 @@
 ## 功能
 
 - Gateway WebSocket + REST 传输，token 刷新与重连退避。
-- 每个 QQ 聊天独立工作区、会话与权限档；`perChatWorkspace` 下新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立 `people.md`、`records/`、`chat-history/`。可选 `sharedWorkspacePath` 是经过校验的跨群共享目录（明确非私密），会自动挂进每个 QQ 工作区的 DSH environment。
+- 每个 QQ 聊天独立工作区、会话与权限档；`perChatWorkspace` 下新工作区从 `workspaceTemplateDir` 复制人格/知识库，并生成独立 `people.md`、`records/`、`chat-history/`、`attachments/`。可选 `sharedWorkspacePath` 是经过校验的跨群**可写**任务/素材工作区（明确非私密），自动挂进每个 QQ 工作区的 DSH environment；每轮默认路由 `private`（共享区只读参考、guard 拒绝写共享），仅明确跨群/共享需求才 `shared`；群聊/隐私产物永不写共享区。
 - 白名单 + 8 位配对码；未配对聊天不写盘。
 - QQ 内斜杠命令（`/help` `/status` `/new` `/model` `/think` `/stop`）在桥接核心就地处理，不进模型。
 - 长回复按段落/换行分片；markdown 自动降级纯文本；长回合支持安全分段与收到新消息时打断。
-- 入站图片附件与出站 `[[img: 相对路径]]` / `[[file: 相对路径]]` 媒体发送，带路径/大小安全校验：图片与普通文件（文件卡片）、MP4 视频（file_type 2）、SILK 语音（file_type 3），每轮最多 5 个；Markdown 发送失败自动降级纯文本。
-- **OneBot 群归档（只收不发）**：按 OneBot v11 归档群消息/媒体到 SQLite 与 SHA-256 媒体文件；从不发消息，也不触发 DSH 回合。忽略发送者 ID / 自身消息 / 纯 @ / 仅触发词消息均按 ID 过滤，绝不按昵称。官方群 openid → OneBot 数字群号映射。
-- 归档群消息通过 `agent.inject` 以每条独立、带只读标记的上下文条目（非 user source，`qq-group-archive`）**增量**注入；持久化的会话游标只发送新消息，新会话/换代/游标被淘汰/DSH `compaction/summary` 时重放一次有界窗口。唯一真实用户消息是当前请求。每条含只读标记、发送者/元数据与安全的本地媒体路径。
+- 官方机器人入站图片与文件都下载到当前聊天私有工作区（`attachments/incoming/`，manifest 记录来源 ID/文件名/MIME/大小/SHA-256/状态与 origin）；图片同时转成 DSH 图片附件，文件可按路径读取。出站 `[[img: 相对路径]]` / `[[file: 相对路径]]` 媒体发送，带路径/大小安全校验：图片与普通文件（文件卡片）、MP4 视频（file_type 2）、SILK 语音（file_type 3），每轮最多 5 个；Markdown 发送失败自动降级纯文本。
+- **OneBot 群归档（只收不发）**：按 OneBot v11 归档群消息/媒体到 SQLite 与 SHA-256 媒体文件；从不发消息，也不触发 DSH 回合。NowLuma/OneBot 事件经翻译层保留 raw 并标记 origin（`member`/`self`/`official-bot`）；self 与配置的官方机器人消息仍存库（按群+消息 ID 去重）但默认不注入。忽略噪音 ID / 纯 @ / 仅触发词消息按 ID 过滤，绝不按昵称。官方群 openid → OneBot 数字群号映射。
+- 归档群消息通过 `agent.inject` 以每条独立只读上下文条目（非 user source，`qq-group-archive`）**增量**注入；持久化会话游标只发送新消息，新会话/换代/游标被淘汰/DSH `compaction/summary` 时重锚一次有界**50 条种子窗口**。唯一真实用户消息是当前请求。条目紧凑（`[时间] 昵称 (#ID): 正文`、`↪ 昵称 (#ID): …`、`[图片 attachments/archive/...]`），只读/字段语义由提示词/工作区说明统一解释，source 只带 kind/messageId/seq 等定位字段；归档媒体物化到私有工作区；`qq_history` 提供递进有界查询（list/around/details/search；search 必须缩小范围；self/官方机器人需显式包含并标注；仅当前映射群、无群号参数）。
 - 记忆与换代：`sessionTurnLimit` 默认 50，完成自动换代、旧日志保留；`session_search` 按工作区隔离。映射群归档导出到 `chat-history/onebot/group-<id>.md`。
 - 回复流安全：回合结束前绝不发送未确认的 attempt 草稿，也绝不拼接多个 attempt；只有已确认、单 attempt、无工具调用且回合跑满 `firstDelayMs` 的最终回复才按严格衔接的分段逐条发送，拼接结果 === 完整最终文本。
 - 设置页与 `GET /api/qq-bridge` 可观测：归档/跳过计数、最近注入上下文等。
@@ -33,11 +33,11 @@
 | `src/plugin/index.ts` | 插件入口、Config、`/qq` 命令与设置 API |
 | `src/plugin/client.ts` | DSH 设置页客户端（React，`window.__ModuleLoader__`） |
 
-核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（52 个用例）。
+核心/适配器与插件构建检查位于 `src/tests/`，通过 `npm test` 运行（57 个用例）。
 
 ## 配置
 
-DSH 凭据引用使用 `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`；归档 token 默认使用 `LLBOT_ACCESS_TOKEN`（保留旧凭据名，CLI 也接受 `ONEBOT_ACCESS_TOKEN`）；不要把明文写进仓库或 profile。配置键与默认值由 `src/plugin/index.ts` 的 `Config` 定义，`cordis.patch.yml` 有说明：工作区路径、`sharedWorkspacePath`、权限档、markdown、安全流式、附件、图片、超时、`interruptOnInbound`、`onebot`/`llbot` 的 groups/users/ignoreUserIds/ignoreSenders/triggerWords/ignoreSelf/messageTypes/groupMap/context。设置页 zh/en 文案集中在 `STRINGS`，渲染代码只引用键。
+DSH 凭据引用使用 `QQ_BOT_APP_ID` / `QQ_BOT_CLIENT_SECRET`；归档 token 默认使用 `LLBOT_ACCESS_TOKEN`（保留旧凭据名，CLI 也接受 `ONEBOT_ACCESS_TOKEN`）；不要把明文写进仓库或 profile。配置键与默认值由 `src/plugin/index.ts` 的 `Config` 定义，`cordis.patch.yml` 有说明：工作区路径、`sharedWorkspacePath`、权限档、markdown、安全流式、附件、图片、超时、`interruptOnInbound`、`onebot`/`llbot` 的 groups/users/ignoreUserIds/officialBotIds/ignoreSenders/triggerWords/ignoreSelf/messageTypes/groupMap/context（默认种子 50）。设置页 zh/en 文案集中在 `STRINGS`，渲染代码只引用键。
 
 ### 路径配置
 

@@ -28,7 +28,7 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 52 node:test cases
+npm test            # build + 57 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```
@@ -52,21 +52,21 @@ const adapter = createOneBotArchiveAdapter({
 adapter.start((err) => console.error('ingest failed', err))
 adapter.onNewMessage(async (message) => {
   if (!message) return
-  const ctx = adapter.buildContext(message.groupId, { limit: 30, maxChars: 12000 })
-  // ctx.entries: one independent read-only entry per archived message
+  const ctx = adapter.buildContext(message.groupId, { limit: 50, maxChars: 12000 })
+  // ctx.entries: one compact read-only entry per archived message (50-message bounded seed by default)
   // ctx.images: [{ messageId, path, mime, sha256, summary }], all local files
 })
 ```
 
-Data model: `messages` table (unique per group id + message id; carries seq, sender, time, text, segment JSON, reply target/snapshot, raw event); `media` table (segment index, type, magic-byte MIME, byte size, dimensions, sha256, local path, status). Files live under `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`; identical content is shared. Legacy `qq-bridge/llbot` export and `LlbotAdapter` names remain available.
+Data model: `messages` table (unique per group id + message id; carries seq, sender, time, text, segment JSON, reply target/snapshot, raw event, origin=member/self/official-bot); `media` table (segment index, type, magic-byte MIME, byte size, dimensions, sha256, local path, status). Files live under `<mediaDir>/<sha256[0:2]>/<sha256>.<ext>`; identical content is shared. Legacy `qq-bridge/llbot` export and `LlbotAdapter` names remain available; existing databases gain the origin column on first open.
 
 ## DSH plugin
 
 See [PLUGIN.zh.md](PLUGIN.zh.md) / [PLUGIN.md](PLUGIN.md). The compiled entry is `dist/plugin/index.js`; `cordis.patch.yml`, `locale/`, `icon.svg` ship at package root.
 
-The OneBot archive is **receive-only**: in **Settings → QQ 接入 → OneBot 群归档**, fill in OneBot URLs, token, allowed groups/users, ignored sender ids (QQ uid/openid/UIN, never nicknames), trigger words and message types. Add `official group openid=OneBot numeric group id` lines under the group map. When the official bot is mentioned in a mapped group, new archived messages are injected as separate read-only context entries (`agent.inject` with a non-user source kind), tracked per session by a persisted cursor; the only real user message is the current request. Replies still go through the official bot API.
+The OneBot archive is **receive-only**: in **Settings → QQ 接入 → OneBot 群归档**, fill in OneBot URLs, token, allowed groups/users, ignored noise ids, official bot account ids (`officialBotIds`), trigger words and message types. Add `official group openid=OneBot numeric group id` lines under the group map. NowLuma/OneBot raw group events pass through one normalization layer that preserves `raw`; self (NowLuma self/message_sent) and official-bot messages are **still archived and marked**, but not injected by default. When the official bot is mentioned in a mapped group, new archived messages are injected as separate read-only context entries (`agent.inject`, non-user source) with a persisted per-session cursor: a new session/rotation/compaction re-anchors a bounded seed window (default 50), then only newer messages are injected. Entries are compact (`[time] nickname (#id): text`, `↪` replies, `[image relative/path]`); read-only and field semantics are explained once in the prompt/workspace note, and source carries only kind/messageId/seq and similar locators. The only real user message is the current request; replies still go through the official bot API.
 
-Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona/knowledge base and get private `people.md`, `records/` and `chat-history/`. Mapped OneBot history is exported to `chat-history/onebot/group-<id>.md` (`llbot.historyLimit`, default 500). Optional `sharedWorkspacePath` adds one cross-group shared directory (explicitly non-private; validated so it never overlaps `workspaceRoot` or `dshHome`) and is attached to each QQ workspace's DSH environment. Outbound media supports Markdown, images, generic files, MP4 video and SILK voice via `[[img: path]]` or `[[file: path]]` (up to 5 per reply). `sessionTurnLimit` defaults to 50: after 50 completed turns the chat rotates to a new session while old session logs remain searchable via `session_search` (scoped per workspace).
+Each group or private chat gets its own workspace (`perChatWorkspace`) and DSH session. New workspaces are seeded from `workspaceTemplateDir` with the persona/knowledge base and get private `people.md`, `records/`, `chat-history/` and `attachments/`. Mapped OneBot history is exported to `chat-history/onebot/group-<id>.md` (`llbot.historyLimit`, default 500). Received images/files are downloaded into the private chat workspace (`attachments/incoming/`; archive media is materialized on demand under `attachments/archive/`), with a manifest recording source/message id/file name/MIME/size/SHA-256/status and self/official-bot marks; attachments never go to the shared workspace. The read-only `qq_history` tool queries only the current chat's mapped group database progressively (list/around/details/search; search requires a narrowed time/sender/type/anchor scope and is never a full-database scan; self/official-bot are hidden unless explicitly included and then marked; no group-id argument; never shared area or other groups). Optional `sharedWorkspacePath` is a **writable** cross-group task/asset workspace (explicitly non-private; validated so it never overlaps `workspaceRoot` or `dshHome`), attached to each QQ workspace's DSH environment. Each turn routes to `private` by default (shared is read-only reference and guard denies shared writes); only explicit cross-group/shared intent routes to `shared`. Chat logs, people.md, records/, attachments and private data are never written to shared. Outbound media supports Markdown, images, generic files, MP4 video and SILK voice via `[[img: path]]` or `[[file: path]]` (up to 5 per reply). `sessionTurnLimit` defaults to 50: after 50 completed turns the chat rotates to a new session while old session logs remain searchable via `session_search` (scoped per workspace).
 
 Reply streaming is safe: transient attempt text is never sent before the turn ends, and attempts are never concatenated. Only a confirmed single-attempt, tool-call-free final reply of a turn that already ran `stream.firstDelayMs` may be split into serial segments; everything else is sent once as the final reply.
 

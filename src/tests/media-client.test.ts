@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { MediaStore, sanitizeFileName } from '../core/media.js'
 import { FILE_TYPE_FILE, FILE_TYPE_IMAGE, FILE_TYPE_VIDEO, FILE_TYPE_VOICE, mediaTypeFor } from '../plugin/qq-protocol.js'
-import { extractMediaMarkers } from '../plugin/bridge.js'
+import { extractMediaMarkers, QqBridge } from '../plugin/bridge.js'
 
 test('media store rejects unsafe URLs, enforces streaming size limit and sanitizes names', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-media-'))
@@ -96,4 +96,31 @@ test('outbound media detection covers images, files, mp4 video, silk voice and f
   const marked = extractMediaMarkers('正文\n[[file: a.pdf]]\n[[img: b.png]]\n[[附件：c.txt]]\n[[image: b.png]]')
   assert.equal(marked.text, '正文')
   assert.deepEqual(marked.paths, ['a.pdf', 'b.png', 'c.txt'])
+})
+
+test('official-bot incoming images and files are downloaded into the private workspace with manifest entries', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-incoming-'))
+  const saved: any[] = []
+  const ctx = { get: (name: string) => name === 'attachments' ? { imageLimits: { mediaTypes: ['image/png'], maxImagesPerMessage: 4 }, saveImages: async (inputs: any[]) => inputs.map((input) => { saved.push(input); return { id: 'ref-' + saved.length, mediaType: input.mediaType } }) } : undefined }
+  const bridge = new QqBridge(ctx, { dshHome: dir, attachments: true, maxImageBytes: 1024, onebot: { enabled: false, groups: [] } }, () => {})
+  ;(bridge as any).client = { download: async (url: string) => url.includes('doc')
+    ? { bytes: Buffer.from('pdf-bytes'), contentType: 'application/pdf' }
+    : { bytes: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), contentType: 'image/png' } }
+  const message = { kind: 'group', chatId: 'g1', messageId: 'q1', timestamp: 1700000000000, attachments: [
+    { filename: 'notes.pdf', content_type: 'application/pdf', url: 'https://example.test/doc' },
+    { filename: 'photo.png', content_type: 'image/png', url: 'https://example.test/img' },
+  ] }
+  const chatDir = path.join(dir, 'chat')
+  const { blocks, stats } = await bridge.buildContent(message, 'request', { workspaceDir: chatDir })
+  assert.equal(stats.files, 1)
+  assert.equal(stats.images, 1)
+  assert.ok(blocks.some((block: any) => block.type === 'image'))
+  const text = blocks.filter((block: any) => block.type === 'text').map((block: any) => block.text).join('\n')
+  assert.ok(text.includes('attachments/incoming/'))
+  const manifest = readFileSync(path.join(chatDir, 'attachments', 'manifest.jsonl'), 'utf8')
+  assert.ok(manifest.includes('notes.pdf') && manifest.includes('photo.png'))
+  assert.ok(manifest.includes('application/pdf'))
+  const lines = manifest.trim().split('\n').map((line) => JSON.parse(line))
+  for (const entry of lines) assert.ok(existsSync(path.join(chatDir, ...entry.relPath.split('/'))))
+  rmSync(dir, { recursive: true, force: true })
 })

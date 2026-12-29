@@ -39,7 +39,7 @@ test('adapter archives event with media, dedupes and builds context (receive-onl
   filtered.close()
   const ctx = adapter.buildContext('123')
   assert.ok(ctx.text.includes('Bob'))
-  assert.ok(ctx.text.includes('[图片: 图]'))
+  assert.ok(ctx.text.includes('[图片 未物化]'))
   assert.equal(ctx.images.length, 1)
   assert.ok(ctx.images[0].path.endsWith('.png'))
   for (const method of ['sendText', 'sendImage', 'sendFile', 'sendSticker']) assert.equal(typeof (adapter as any)[method], 'undefined')

@@ -141,7 +141,7 @@ export function collectImages(messageId: string, seq: string | undefined, segmen
     images.push({
       messageId, seq, segmentIndex: index,
       kind: seg.media.kind,
-      path: seg.media.path,
+      path: seg.media.workspacePath || seg.media.path,
       mime: seg.media.mime,
       sha256: seg.media.sha256,
       summary: (seg as { summary?: string }).summary,

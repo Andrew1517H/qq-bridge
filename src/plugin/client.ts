@@ -133,10 +133,12 @@ const STRINGS = {
         llbotGroupsPlaceholder: '123456789 或 *',
         llbotUsersPlaceholder: '10001, 10002 或留空',
         llbotIgnoreUsers: '忽略的发送者 ID（逗号分隔；QQ uid / openid / UIN，不是昵称）',
-        llbotIgnoreUsersPlaceholder: '官方机器人 QQ 号，例如 10001',
+        llbotIgnoreUsersPlaceholder: '噪音账号 QQ 号，例如 10001',
+        llbotOfficialBotIds: '官方机器人账号 ID（逗号分隔；归档并标记为 official-bot，默认不注入）',
+        llbotOfficialBotIdsPlaceholder: '官方机器人 QQ 号，例如 10001',
         llbotTriggerWords: '触发词（逗号分隔；剥离 @ 后只含触发词的消息会被跳过）',
         llbotTriggerWordsPlaceholder: '例如 机器人, bot（可留空）',
-        llbotIgnoreSelf: '忽略 OneBot 自身消息（self_id / message_sent）',
+        llbotIgnoreSelf: '默认不注入 OneBot 自身消息（仍归档并标记为 self）',
         llbotMsgTypes: '允许归档的消息类型（至少包含一种）',
         llbotGroupMap: '官方群 → OneBot 群映射（每行 openid=群号）',
         llbotGroupMapPlaceholder: '官方群 openid=OneBot 数字群号（每行一条）',
@@ -259,10 +261,12 @@ const STRINGS = {
         llbotGroupsPlaceholder: '123456789 or *',
         llbotUsersPlaceholder: '10001, 10002 or empty',
         llbotIgnoreUsers: 'Ignored sender ids (comma separated; QQ uid / openid / UIN, never nicknames)',
-        llbotIgnoreUsersPlaceholder: 'the official bot QQ id, e.g. 10001',
+        llbotIgnoreUsersPlaceholder: 'noise account QQ id, e.g. 10001',
+        llbotOfficialBotIds: 'Official bot account ids (comma separated; archived and marked official-bot, not injected by default)',
+        llbotOfficialBotIdsPlaceholder: 'official bot QQ id, e.g. 10001',
         llbotTriggerWords: 'Trigger words (comma separated; messages that only contain trigger words after stripping @ are skipped)',
         llbotTriggerWordsPlaceholder: 'e.g. bot, archive (optional)',
-        llbotIgnoreSelf: 'Ignore the OneBot account\'s own messages (self_id / message_sent)',
+        llbotIgnoreSelf: 'Do not inject OneBot self messages by default (still archived and marked self)',
         llbotMsgTypes: 'Message types to archive (at least one must be present)',
         llbotGroupMap: 'Official group → OneBot group map (one openid=group id per line)',
         llbotGroupMapPlaceholder: 'official group openid=OneBot numeric group id (one per line)',
@@ -397,6 +401,7 @@ const STRINGS = {
           groups: (s.groups ?? []).join(', '),
           users: (s.users ?? []).join(', '),
           ignoreUserIds: (s.ignoreUserIds ?? s.ignoreSenders ?? []).join(', '),
+          officialBotIds: (s.officialBotIds ?? []).join(', '),
           triggerWords: (s.triggerWords ?? []).join(', '),
           groupMap: mapText,
         })
@@ -537,7 +542,7 @@ const STRINGS = {
         return out
       }
       const lb = llbotForm
-      const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', triggerWords: '', groupMap: '' }
+      const lbText = llbotText ?? { groups: '', users: '', ignoreUserIds: '', officialBotIds: '', triggerWords: '', groupMap: '' }
       const setLb = (patch) => setLlbBotForm((cur) => ({ ...(cur ?? {}), ...patch }))
       const setLbContext = (patch) => setLb({ context: { ...((lb ?? {}).context ?? {}), ...patch } })
       const lbInput = (value, onChange, placeholder, type) => h('input', {
@@ -563,6 +568,7 @@ const STRINGS = {
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroups')), lbInput(lbText.groups, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groups: v })), t('llbotGroupsPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotUsers')), lbInput(lbText.users, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), users: v })), t('llbotUsersPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotIgnoreUsers')), lbInput(lbText.ignoreUserIds, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), ignoreUserIds: v })), t('llbotIgnoreUsersPlaceholder'))),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotOfficialBotIds')), lbInput(lbText.officialBotIds, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), officialBotIds: v })), t('llbotOfficialBotIdsPlaceholder'))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotTriggerWords')), lbInput(lbText.triggerWords, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), triggerWords: v })), t('llbotTriggerWordsPlaceholder'))),
             lbCheck(t('llbotIgnoreSelf'), lb.ignoreSelf !== false, (v) => setLb({ ignoreSelf: v })),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotMsgTypes')), h('div', { className: 'dshqq-checks' },
@@ -573,7 +579,7 @@ const STRINGS = {
                   setLb({ messageTypes: checked ? [...new Set([...current, type])] : current.filter((entry) => entry !== type) })
                 })))),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotGroupMap')), lbTextarea(lbText.groupMap, (v) => setLlbBotText((cur) => ({ ...(cur ?? lbText), groupMap: v })), t('llbotGroupMapPlaceholder'))),
-            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextLimit')), lbInput(lb.context?.limit, (v) => setLbContext({ limit: Number(v) || 30 }), '30', 'number')),
+            h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextLimit')), lbInput(lb.context?.limit, (v) => setLbContext({ limit: Number(v) || 50 }), '50', 'number')),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotContextChars')), lbInput(lb.context?.maxChars, (v) => setLbContext({ maxChars: Number(v) || 12000 }), '12000', 'number')),
             h('div', { className: 'dshqq-field' }, h('span', { className: 'dshqq-key' }, t('llbotHistoryLimit')), lbInput(lb.historyLimit, (v) => setLb({ historyLimit: Number(v) || 0 }), '500', 'number')),
             h('div', { className: 'dshqq-actions' },
@@ -585,6 +591,7 @@ const STRINGS = {
                   users: splitList(lbText.users),
                   ignoreUserIds: splitList(lbText.ignoreUserIds),
                   ignoreSenders: splitList(lbText.ignoreUserIds),
+                  officialBotIds: splitList(lbText.officialBotIds),
                   triggerWords: splitList(lbText.triggerWords),
                   messageTypes: lb.messageTypes ?? [],
                   groupMap: parseGroupMap(lbText.groupMap),
@@ -599,6 +606,7 @@ const STRINGS = {
                       groups: (next.groups ?? []).join(', '),
                       users: (next.users ?? []).join(', '),
                       ignoreUserIds: (next.ignoreUserIds ?? next.ignoreSenders ?? []).join(', '),
+                      officialBotIds: (next.officialBotIds ?? []).join(', '),
                       triggerWords: (next.triggerWords ?? []).join(', '),
                       groupMap: Object.entries(next.groupMap ?? {}).map(([key, value]) => key + '=' + value).join('\n'),
                     })
