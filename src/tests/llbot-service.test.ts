@@ -24,6 +24,105 @@ test('normalizeLlbotSettings parses lists, message types, group map and rejects 
   assert.deepEqual(normalizeGroupMap({ 'group:openid-a': '123' }), { 'openid-a': '123' })
 })
 
+test('normalizeLlbotSettings parses and clamps keyword relay settings', () => {
+  const s = normalizeLlbotSettings({ keywordRelay: { enabled: true, keywords: '奶蛙, 帮忙 看看\n奶蛙', cooldownSeconds: 9999 } }, DEFAULT_LLBOT_SETTINGS)
+  assert.deepEqual(s.keywordRelay, { enabled: true, keywords: ['奶蛙', '帮忙 看看'], cooldownSeconds: 3600 })
+  assert.deepEqual(normalizeLlbotSettings({}, DEFAULT_LLBOT_SETTINGS).keywordRelay, { enabled: false, keywords: [], cooldownSeconds: 30 })
+  assert.equal(normalizeLlbotSettings({ keywordRelay: { enabled: 'yes', cooldownSeconds: -5 } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.enabled, false)
+  assert.equal(normalizeLlbotSettings({ keywordRelay: { cooldownSeconds: -5 } }, DEFAULT_LLBOT_SETTINGS).keywordRelay.cooldownSeconds, 30)
+})
+
+test('keyword relay sends one bounded @ wake per group only for matching mapped member messages', async () => {
+  const settings = baseSettings({
+    groupMap: { 'openid-a': '123' },
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 60 },
+  })
+  const calls = []
+  const svc = new LlbotService({ settings, accessToken: 'tok' })
+  svc.adapter = {
+    client: {
+      call: async (action, params) => {
+        calls.push({ action, params })
+        return { message_id: 7 }
+      },
+    },
+  }
+  svc.canRelayGroup = () => true
+  const message = textMsg({ origin: 'member', text: '奶蛙 在吗', segments: [{ type: 'text', text: '奶蛙 在吗' }] })
+  const sent = await svc.maybeRelayKeyword(message)
+  assert.equal(sent.relayed, true)
+  assert.equal((sent as { messageId?: unknown }).messageId, 7)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].action, 'send_group_msg')
+  assert.equal(calls[0].params.group_id, 123)
+  assert.deepEqual(calls[0].params.message[0], { type: 'at', data: { qq: '90001' } })
+  assert.match(calls[0].params.message[1].data.text, /请回复关键词消息（Bob）：奶蛙 在吗/u)
+  assert.equal(svc.snapshot().stats.relayed, 1)
+  assert.equal(svc.snapshot().stats.relayFailed, 0)
+  assert.equal(svc.snapshot().lastRelayError, null)
+  assert.equal((await svc.maybeRelayKeyword(message)).reason, 'cooldown')
+  assert.equal(calls.length, 1)
+  assert.equal((await svc.maybeRelayKeyword(textMsg({ origin: 'member', groupId: '456', text: '奶蛙', segments: [{ type: 'text', text: '奶蛙' }] }))).reason, 'unmapped')
+  assert.equal((await svc.maybeRelayKeyword(textMsg({ origin: 'official-bot', text: '奶蛙', segments: [{ type: 'text', text: '奶蛙' }] }))).reason, 'origin')
+  assert.equal((await svc.maybeRelayKeyword(textMsg({ origin: 'self', text: '奶蛙', segments: [{ type: 'text', text: '奶蛙' }] }))).reason, 'origin')
+  assert.equal((await svc.maybeRelayKeyword(textMsg({ origin: 'member', text: 'hello', segments: [{ type: 'text', text: 'hello' }] }))).reason, 'no-keyword')
+  const mentioned = textMsg({
+    origin: 'member', text: '奶蛙', segments: [{ type: 'mention', userId: '90001' }, { type: 'text', text: ' 奶蛙' }],
+  })
+  assert.equal((await svc.maybeRelayKeyword(mentioned)).reason, 'already-mentioned')
+  svc.canRelayGroup = () => false
+  assert.equal((await svc.maybeRelayKeyword(message)).reason, 'group-not-allowed')
+  assert.equal(calls.length, 1)
+})
+
+test('keyword relay skips disabled settings and records bounded send failures', async () => {
+  const disabled = new LlbotService({ settings: baseSettings({ groupMap: { 'openid-a': '123' }, officialBotIds: ['90001'] }), accessToken: 'tok' })
+  assert.equal((await disabled.maybeRelayKeyword(textMsg({ origin: 'member', text: '奶蛙' }))).reason, 'disabled')
+
+  const failing = new LlbotService({
+    settings: baseSettings({
+      groupMap: { 'openid-a': '123' },
+      officialBotIds: ['90001'],
+      keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 60 },
+    }),
+    accessToken: 'tok',
+  })
+  let attempts = 0
+  failing.adapter = {
+    client: {
+      call: async () => {
+        attempts += 1
+        throw new Error('receiver offline')
+      },
+    },
+  }
+  failing.canRelayGroup = () => true
+  const message = textMsg({ origin: 'member', text: '奶蛙', segments: [{ type: 'text', text: '奶蛙' }] })
+  const failed = await failing.maybeRelayKeyword(message)
+  assert.equal(failed.relayed, false)
+  assert.equal(failed.reason, 'send-failed')
+  assert.equal(attempts, 1)
+  assert.equal(failing.snapshot().stats.relayFailed, 1)
+  assert.match(failing.snapshot().lastRelayError, /receiver offline/u)
+  assert.equal((await failing.maybeRelayKeyword(message)).reason, 'cooldown')
+  assert.equal(attempts, 1)
+
+  const noTarget = new LlbotService({
+    settings: baseSettings({
+      groupMap: { 'openid-a': '123' },
+      officialBotIds: [],
+      keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 60 },
+    }),
+    accessToken: 'tok',
+  })
+  noTarget.adapter = { client: { call: async () => { throw new Error('must not send without a target') } } }
+  noTarget.canRelayGroup = () => true
+  const noTargetResult = await noTarget.maybeRelayKeyword(message)
+  assert.equal(noTargetResult.reason, 'send-failed')
+  assert.match(noTarget.snapshot().lastRelayError, /officialBotIds/u)
+})
+
 test('detectMessageTypes classifies segments', () => {
   assert.deepEqual(detectMessageTypes({ segments: [{ type: 'text', text: 'hi' }, { type: 'image', subType: 'sticker' }] }).sort(), ['sticker', 'text'])
   assert.deepEqual(detectMessageTypes({ segments: [{ type: 'image', subType: '0' }] }), ['image'])
@@ -69,7 +168,7 @@ test('composeOfficialPrompt labels chat history as read-only and workspace as op
   assert.ok(full.indexOf('【当前工作区') < full.indexOf('【当前请求'))
 })
 
-test('LlbotService reads context only for mapped official chats and never sends', () => {
+test('LlbotService reads context only for mapped official chats and exposes no model-output send API', () => {
   const svc = new LlbotService({ settings: baseSettings({ groupMap: { 'openid-a': '123' }, context: { limit: 11, maxChars: 222, includeMediaPaths: false } }), accessToken: 'tok' })
   const calls = []
   svc.adapter = {
@@ -298,5 +397,17 @@ test('bridge one-click actions allow archive group and link official group to re
   assert.equal((linked as any).settings.groupMap['group-openid-1'], '999')
   assert.equal((linked as any).settings.groups.includes('999'), true)
   assert.equal(bridge.isAllowed('member-1', { kind: 'group', chatId: 'group-openid-1' }), true)
+  ;(bridge as any).client = {}
+  assert.equal((bridge as any).isKeywordRelayGroup('999'), true)
+  assert.equal((bridge as any).isKeywordRelayGroup('888'), false)
+  const saved = await bridge.setLlbotSettings({
+    ...bridge.onebotSettings,
+    enabled: false,
+    officialBotIds: ['90001'],
+    keywordRelay: { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 30 },
+  }, undefined)
+  assert.equal(saved.ok, true)
+  assert.match(saved.warning, /未启用/u)
+  assert.deepEqual((saved as any).settings.keywordRelay, { enabled: true, keywords: ['奶蛙'], cooldownSeconds: 30 })
   rmSync(dir, { recursive: true, force: true })
 })

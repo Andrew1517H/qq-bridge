@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "QQ 接入",
-    "description": "把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应独立工作区与权限档（owner / guest / readonly）；可用只收不发的 OneBot 群归档接收群消息，官方机器人被 @ 时按群映射读取只读上下文后经机器人 API 回复。"
+    "description": "把 QQ 官方机器人 API v2 接到 DSH：每个 QQ 聊天对应独立工作区与权限档（owner / guest / readonly）；可用默认只收不发的 OneBot 群归档接收群消息，官方机器人被 @ 时按群映射读取只读上下文后经机器人 API 回复；可选关键词唤醒让接收端代发一条固定 @ 唤醒消息。"
   }
 }
