@@ -51,6 +51,7 @@ import {
   REPLY_LEASE_RENEWAL_TEXT,
   composeOfficialContext,
   composeOfficialPrompt,
+  composeOfficialTurnContext,
   composeOfficialTurnPrompt,
 } from './llbot-service.js'
 import {
@@ -368,6 +369,16 @@ export class QqBridge {
       if (allowAllUsers || this.isGroupAllowed(chatId)) return true
     }
     return false
+  }
+
+  /** Official group openid is mapped to a receiver group and authorized for the official bot. */
+  isOfficialChatAllowed(chatId) {
+    const value = String(chatId ?? '').trim()
+    if (value.length === 0) return false
+    const mapped = this.llbotSettings?.groupMap?.[value]
+    if (mapped === undefined || mapped === null || String(mapped).trim().length === 0) return false
+    const allowAllUsers = Array.isArray(this.config.allowFrom) && this.config.allowFrom.includes('*')
+    return allowAllUsers || this.isGroupAllowed(value)
   }
 
   /** Official bot gateway is connected and can receive the receiver-sent wake message. */
@@ -759,7 +770,7 @@ export class QqBridge {
     if (chatId.length === 0) return { ok: false, status: 400, error: '缺少官方群 openid' }
     if (text.length === 0 && mediaPaths.length === 0) return { ok: false, status: 400, error: '没有要补发的内容' }
     if (text.length > 20_000) return { ok: false, status: 413, error: '补发文本过长' }
-    if (!this.isKeywordRelayGroup(chatId)) return { ok: false, status: 403, error: '只能向已映射且已授权的官方群补发' }
+    if (!this.isOfficialChatAllowed(chatId)) return { ok: false, status: 403, error: '只能向已映射且已授权的官方群补发' }
     if (this.isOfficialBotConnected() !== true) return { ok: false, status: 503, error: '官方机器人尚未连接' }
     const message = { kind: 'group', chatId, userId: 'operator', messageId: undefined, text: '', attachments: [] }
     const chat = this.chatContext(message)
@@ -1896,9 +1907,16 @@ export class QqBridge {
       // Fallback only when the host has no inject API: keep the old full prompt every turn.
       const staticFallback = !alreadySeeded && !legacySeeded && !canInjectStatic
       const promptMessage = this.withArchiveMentions(message, requestMentions)
+      const turnContext = canInjectStatic
+        ? composeOfficialTurnContext(promptMessage, { workScope: route.scope, workScopeReason: route.reason })
+        : ''
+      const textualRequest = String(promptMessage.text ?? '')
+      const hasInboundAttachments = Array.isArray(message.attachments) && message.attachments.length > 0
       const text = staticFallback
         ? composeOfficialPrompt('', promptMessage, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
-        : composeOfficialTurnPrompt(promptMessage, { workScope: route.scope, workScopeReason: route.reason })
+        : canInjectStatic
+          ? (textualRequest.trim().length > 0 || hasInboundAttachments ? textualRequest : '（引用消息，无文字正文）')
+          : composeOfficialTurnPrompt(promptMessage, { workScope: route.scope, workScopeReason: route.reason })
       const { blocks: content, stats } = await this.buildContent(message, text, { workspaceDir: tenant?.dir ?? '', chatKey: tenant?.key ?? '' })
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
@@ -1921,6 +1939,18 @@ export class QqBridge {
         }
       } else if (!alreadySeeded && legacySeeded) {
         await this.markContextSeeded(sessionId)
+      }
+      if (canInjectStatic && turnContext.length > 0) {
+        try {
+          agent.inject({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: turnContext }],
+            source: { kind: 'qq-bridge-turn-context' },
+          })
+        } catch (error) {
+          this.report(`注入本轮只读上下文失败（${sessionId}）`, error)
+        }
       }
       await this.injectArchiveEntries(agent, sessionId, archiveEntries, archiveGroupId)
       agent.followup({

@@ -9,7 +9,8 @@ import { REPLY_LEASE_RENEWAL_TEXT } from '../plugin/llbot-service.js'
 function makeBridge(dir) {
   return new QqBridge({ on: () => () => {} }, {
     dshHome: dir,
-    allowFrom: ['*'],
+    allowFrom: [],
+    allowGroups: ['group-demo'],
     perChatWorkspace: true,
     workspaceRoot: path.join(dir, 'workspaces'),
     onebot: { enabled: false, groups: [] },
@@ -21,7 +22,7 @@ test('manual reply is limited to mapped authorized groups and prefers proactive 
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const bridge = makeBridge(dir)
   assert.equal((await bridge.sendManualReply({ chatId: 'group-demo', text: '补发正文' }) as any).status, 403)
-  bridge.isKeywordRelayGroup = () => true
+  ;(bridge as any).llbotSettings = { ...(bridge as any).llbotSettings, groupMap: { 'group-demo': '123456789' } }
   bridge.isOfficialBotConnected = () => true
   bridge.ensureWorkspaceDir = async () => {}
   const sends = []
@@ -52,7 +53,7 @@ test('manual reply falls back to the fixed lease marker and fresh passive msg_id
   const dir = mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-manual-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const bridge = makeBridge(dir)
-  bridge.isKeywordRelayGroup = () => true
+  ;(bridge as any).llbotSettings = { ...(bridge as any).llbotSettings, groupMap: { 'group-demo': '123456789' } }
   bridge.isOfficialBotConnected = () => true
   bridge.ensureWorkspaceDir = async () => {}
   bridge.noteGroupSeen = async () => {}
