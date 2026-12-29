@@ -1673,13 +1673,18 @@ export class QqBridge {
       let llbotContext = ''
       let archiveEntries = []
       let archiveGroupId = null
+      let requestMentions = []
       if (message.kind === 'group' && this.llbot !== null) {
         const found = this.llbot.contextForOfficialChat(message.chatId, { workspaceDir: tenant?.dir ?? '' })
         if (found !== null) {
           archiveEntries = Array.isArray(found.entries) ? found.entries : []
           // The official bot request is mirrored into the OneBot archive by NowLuma; injecting that
           // same message here would duplicate the current request as read-only background.
-          archiveEntries = this.excludeTriggeringArchiveEntry(archiveEntries, message)
+          const triggerEntry = this.findTriggeringArchiveEntry(archiveEntries, message)
+          if (triggerEntry !== null) {
+            requestMentions = Array.isArray(triggerEntry.mentions) ? triggerEntry.mentions : []
+            archiveEntries = archiveEntries.filter((entry) => entry !== triggerEntry)
+          }
           llbotContext = archiveEntries.map((entry) => String(entry?.text ?? '')).join('\n\n')
           archiveGroupId = found.groupId ?? null
           if (llbotContext.length > 0 || archiveEntries.length > 0) {
@@ -1700,9 +1705,10 @@ export class QqBridge {
       const staticPrompt = shouldInjectStatic ? composeOfficialContext(tenant?.dir ?? '', sharedDir ?? '') : ''
       // Fallback only when the host has no inject API: keep the old full prompt every turn.
       const staticFallback = !alreadySeeded && !legacySeeded && !canInjectStatic
+      const promptMessage = this.withArchiveMentions(message, requestMentions)
       const text = staticFallback
-        ? composeOfficialPrompt('', message, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
-        : composeOfficialTurnPrompt(message, { workScope: route.scope, workScopeReason: route.reason })
+        ? composeOfficialPrompt('', promptMessage, tenant?.dir ?? '', sharedDir ?? '', { workScope: route.scope, workScopeReason: route.reason })
+        : composeOfficialTurnPrompt(promptMessage, { workScope: route.scope, workScopeReason: route.reason })
       const { blocks: content, stats } = await this.buildContent(message, text, { workspaceDir: tenant?.dir ?? '', chatKey: tenant?.key ?? '' })
       this.latestReply.delete(sessionId)
       // 分段状态在投递用户消息之前就位：模型一吐字（agent/assistant-stream 帧）就能开始攒。
@@ -1827,26 +1833,52 @@ export class QqBridge {
   }
 
   /**
-   * Remove only the archive echo of the current official request (latest matching text/time),
+   * Find the archive echo of the current official request (latest matching text/time),
    * never older identical messages from the group. The triggering message stays in the archive.
    */
-  excludeTriggeringArchiveEntry(entries, message) {
+  findTriggeringArchiveEntry(entries, message) {
     const list = Array.isArray(entries) ? entries : []
-    const low = (value) => String(value ?? '').replace(/^(?:@\S+\s*)+/u, '').replace(/\s+/gu, ' ').trim().toLowerCase()
+    const low = (value, mentions = []) => {
+      let text = String(value ?? '')
+      for (const label of [...(Array.isArray(mentions) ? mentions : [])].map(String).filter((item) => item.length > 0).sort((a, b) => b.length - a.length)) {
+        if (text.startsWith(label)) text = text.slice(label.length).replace(/^\s+/u, '')
+      }
+      return text.replace(/^(?:@\S+\s*)+/u, '').replace(/\s+/gu, ' ').trim().toLowerCase()
+    }
     const ms = (value) => { const n = Number(value); if (!Number.isFinite(n)) return null; return n < 1e11 ? n * 1000 : n }
     const currentId = String(message?.messageId ?? '')
-    const currentText = low(message?.text)
+    const currentText = low(message?.text, message?.mentions)
     const currentTime = ms(message?.timestamp)
-    let target = null
     const matches = list.filter((entry) => {
       if (currentId.length > 0 && String(entry?.messageId ?? '') === currentId) return true
-      if (currentText.length === 0 || low(entry?.sourceText) !== currentText) return false
+      if (currentText.length === 0 || low(entry?.sourceText, entry?.mentions) !== currentText) return false
       const entryTime = ms(entry?.timestamp)
       return currentTime !== null && entryTime !== null && Math.abs(entryTime - currentTime) <= 10 * 60 * 1000
     })
-    if (matches.length === 0) return list
-    target = matches.reduce((latest, entry) => Number(entry?.timestamp ?? 0) >= Number(latest?.timestamp ?? 0) ? entry : latest, matches[0])
-    return list.filter((entry) => entry !== target)
+    if (matches.length === 0) return null
+    return matches.reduce((latest, entry) => Number(entry?.timestamp ?? 0) >= Number(latest?.timestamp ?? 0) ? entry : latest, matches[0])
+  }
+
+  /** Remove only the triggering echo; kept for callers that just need the filtered list. */
+  excludeTriggeringArchiveEntry(entries, message) {
+    const list = Array.isArray(entries) ? entries : []
+    const target = this.findTriggeringArchiveEntry(list, message)
+    return target === null ? list : list.filter((entry) => entry !== target)
+  }
+
+  /** Prepend @ targets recovered from the group archive when the official event lost them. */
+  withArchiveMentions(message, mentions) {
+    const current = String(message?.text ?? '')
+    const labels = []
+    for (const raw of Array.isArray(mentions) ? mentions : []) {
+      const label = String(raw ?? '').trim()
+      if (label.length === 0 || labels.includes(label)) continue
+      const bare = label.replace(/^@/u, '').trim()
+      if (bare.length > 0 && current.includes(bare)) continue
+      labels.push(label)
+    }
+    if (labels.length === 0) return message
+    return { ...message, text: [labels.join(' '), current].filter((part) => part.length > 0).join(' ') }
   }
 
   /**

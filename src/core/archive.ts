@@ -232,6 +232,26 @@ export class MessageArchive {
     return rows.map((row) => this.rowToMessage(row))
   }
 
+  /** Latest non-empty display name archived for a sender in this group (used to label @ targets). */
+  senderNameFor(groupId: string, userId: string): string {
+    const row: any = this.db.prepare("SELECT sender_name FROM messages WHERE group_id = ? AND user_id = ? AND sender_name IS NOT NULL AND TRIM(sender_name) <> '' ORDER BY timestamp DESC, row_id DESC LIMIT 1").get(groupId, userId)
+    return row?.sender_name == null ? '' : String(row.sender_name)
+  }
+
+  /** Rows with a raw payload after a row id cursor, for one-time mention backfill. */
+  messagesWithRawAfter(rowId: number, limit: number = 200): StoredMessage[] {
+    const max = Math.max(1, Math.min(500, Math.floor(Number(limit) || 200)))
+    const rows = this.db.prepare('SELECT * FROM messages WHERE row_id > ? AND raw_json IS NOT NULL ORDER BY row_id ASC LIMIT ?').all(Number(rowId) || 0, max)
+    return rows.map((row) => this.rowToMessage(row))
+  }
+
+  /** Replace a stored message's segments and keep the searchable plain text in sync. */
+  updateMessageSegments(groupId: string, messageId: string, segments: any[]): void {
+    const text = segmentsToPlainText(segments)
+    this.db.prepare('UPDATE messages SET segments_json = ?, text = ? WHERE group_id = ? AND message_id = ?')
+      .run(JSON.stringify(segments), text, groupId, messageId)
+  }
+
   count(groupId?: string, options: { origins?: MessageOrigin[] } = {}): number {
     const row: any = groupId
       ? (() => { const { where, values } = buildMessageWhere(groupId, options); return this.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${where}`).get(...values) })()

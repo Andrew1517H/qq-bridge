@@ -93,7 +93,8 @@ export function stitchSegments(segments: MessageSegment[] | undefined, options: 
       out += ' '
       continue
     }
-    out += text
+    if (out.length > 0 && /\s$/u.test(out) && /^\s/u.test(text)) out += text.replace(/^\s+/u, '')
+    else out += text
   }
   return out.replace(/[ \t]+$/u, '').replace(/^[ \t]+/u, '')
 }

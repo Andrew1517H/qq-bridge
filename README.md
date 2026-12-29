@@ -12,7 +12,7 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 |---|---|
 | `src/core/` | Pure TS core: message/segment types, SQLite archive (`node:sqlite`), SHA-256 content-addressed media store, archive context builder, reply chunking, GitHub update check. |
 | `src/adapters/onebot/` | OneBot 11 read-only HTTP queries and WebSocket event subscription (auto reconnect, optional access token). |
-| `src/adapters/llbot/` | OneBot group archive adapter (legacy folder/export names kept): normalizes OneBot 11 events, strips leading bot mentions, downloads expiring media with size/URL safety checks, archives them; exposes `buildContext()`. No send API. |
+| `src/adapters/llbot/` | OneBot group archive adapter (legacy folder/export names kept): normalizes OneBot 11 events, keeps @ targets in archived/displayed text while filtering pure-@ noise, downloads expiring media with size/URL safety checks, archives them; exposes `buildContext()`. No send API. |
 | `src/plugin/` | DSH plugin (QQ Official Bot API v2): per-chat workspace/permission isolation, shared workspace boundary, configurable path layer, slash commands, media; includes the receive-only OneBot archive service and read-only context injection. |
 | `src/cli/` | Update check, OneBot readiness probe, standalone archive daemon. |
 | `src/tests/` | `node --test` suites for chunking, normalization, archive/context, media safety, update check, reply streaming, context roles, shared workspaces, ignore rules, path config, deploy config, client build and the workspace QQ history viewer. |
@@ -28,7 +28,7 @@ Pipeline: a **receive-only OneBot group archive** stores group messages/media in
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # build + 63 node:test cases
+npm test            # build + 64 node:test cases
 npm run update-check                 # human-readable report
 npm run update-check -- --json       # JSON output
 ```

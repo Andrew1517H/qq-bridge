@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LlbotAdapter } from '../adapters/llbot/adapter.js'
-import { classifyMessageOrigin, stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
+import { classifyMessageOrigin, normalizeGroupMessage, stripLeadingBotMentions } from '../adapters/llbot/normalize.js'
 import { MessageArchive } from '../core/archive.js'
 import { materializeArchiveMessageAttachments } from '../core/attachments.js'
 import { renderArchiveMarkdown, renderCompactArchiveEntry } from '../core/context.js'
@@ -167,13 +167,24 @@ export function detectMessageTypes(message) {
 export function sanitizeArchiveMessage(message, settings, extraIgnoreIds = []) {
   const s = normalizeOneBotSettings(settings, settings ?? DEFAULT_ONEBOT_SETTINGS)
   const botIds = uniqueStrings([...(s.ignoreUserIds || []), ...(extraIgnoreIds || []), message?.selfId || ''])
-  const { message: stripped, stripped: hadMention } = stripLeadingBotMentions(message, botIds)
-  const text = stitchSegments(stripped.segments, { includeReply: false, includeMediaPaths: false }).trim()
-  let segments = stripped.segments
+  const originalSegments = (Array.isArray(message?.segments) ? message.segments : []).map((seg) => {
+    const type = String(seg?.type ?? '')
+    if (type !== 'at' && type !== 'mention') return seg
+    const userId = String(seg.userId ?? seg.qq ?? '').trim()
+    if (userId === 'all') return { type: 'mention_all' }
+    return userId.length > 0 ? { ...seg, type: 'mention', userId, ...(seg.name ? { name: String(seg.name) } : {}) } : seg
+  })
+  const visible = { ...message, segments: originalSegments }
+  const { message: stripped, stripped: hadMention, removed } = stripLeadingBotMentions(visible, botIds)
+  // Mentions are part of the visible message. Keep them in the archived form, but judge
+  // pure-@ / trigger-only noise against the mention-stripped copy.
+  const noiseText = stitchSegments(stripped.segments, { includeReply: false, includeMediaPaths: false }).trim()
+  const text = stitchSegments(originalSegments, { includeReply: false, includeMediaPaths: false }).trim()
+  let segments = originalSegments
   // Drop leading whitespace gone empty text segments too.
   const hasMediaOrRich = segments.some((seg) => seg.type !== 'text' && seg.type !== 'reply' && seg.type !== 'mention' && seg.type !== 'mention_all')
   if (!hasMediaOrRich) {
-    const normalized = text.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase()
+    const normalized = noiseText.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase()
     if (normalized.length === 0) return { message: null, reason: 'empty-after-mention', transformed: stripped, hadMention }
     let remainder = normalized
     for (const word of [...(s.triggerWords || [])].map((item) => item.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase()).filter((item) => item.length > 0).sort((a, b) => b.length - a.length)) {
@@ -181,8 +192,8 @@ export function sanitizeArchiveMessage(message, settings, extraIgnoreIds = []) {
     }
     if (remainder.length === 0) return { message: null, reason: 'trigger-only', transformed: stripped, hadMention }
   }
-  const transformed = { ...stripped, text }
-  return { message: transformed, reason: 'ok', transformed, hadMention }
+  const transformed = { ...message, segments: originalSegments, text }
+  return { message: transformed, reason: 'ok', transformed, hadMention, removed }
 }
 
 /**
@@ -315,6 +326,7 @@ export class OneBotArchiveService {
   adapter
   running
   selfId
+  selfName
   lastError
   lastEvent
   lastSkipReason
@@ -327,6 +339,7 @@ export class OneBotArchiveService {
     this.adapter = null
     this.running = false
     this.selfId = options.selfId || null
+    this.selfName = options.selfName || ''
     this.lastError = null
     this.lastEvent = null
     this.lastSkipReason = null
@@ -423,9 +436,17 @@ export class OneBotArchiveService {
     try {
       const info = await this.adapter.getSelfInfo()
       this.selfId = String(info.user_id)
+      this.selfName = String(info.nickname ?? '')
+      this.adapter.selfId = this.selfId
+      this.adapter.selfName = this.selfName
     } catch (error) {
       this.lastError = `HTTP login check failed: ${error instanceof Error ? error.message : String(error)}`
       this.report(this.lastError)
+    }
+    try {
+      await this.backfillMentionHistory(extraIgnore)
+    } catch (error) {
+      this.report('恢复历史消息的 @ 标记失败', error)
     }
     this.adapter.onNewMessage((message, source) => {
       if (source?.selfId && !this.selfId) this.selfId = String(source.selfId)
@@ -443,6 +464,48 @@ export class OneBotArchiveService {
     })
     this.running = true
     return { ok: true, dataDir, mediaDir, selfId: this.selfId }
+  }
+
+  /**
+   * One-time read/update pass for archived rows written before mentions were kept.
+   * Only leading mentions that targeted configured bots / self were lost; restore them
+   * from the stored OneBot raw event and keep the remaining segments (with media) intact.
+   */
+  async backfillMentionHistory(extraIgnoreIds = [], maxRows = 1000) {
+    if (!this.adapter || !this.adapter.archive) return 0
+    const botIds = uniqueStrings([...(this.settings.ignoreUserIds || []), ...(extraIgnoreIds || []), this.selfId || ''])
+    const archive = this.adapter.archive
+    let cursor = 0
+    let scanned = 0
+    let updated = 0
+    while (scanned < maxRows) {
+      const rows = archive.messagesWithRawAfter(cursor, Math.min(200, maxRows - scanned))
+      if (!Array.isArray(rows) || rows.length === 0) break
+      scanned += rows.length
+      for (const row of rows) {
+        cursor = Number(row.rowId) || cursor
+        if (!row.raw) continue
+        let normalized = null
+        try { normalized = normalizeGroupMessage(row.raw) } catch { normalized = null }
+        if (normalized === null) continue
+        const { removed } = stripLeadingBotMentions(normalized, botIds)
+        if (removed.length === 0) continue
+        const existing = new Set((row.segments || []).filter((seg) => seg.type === 'mention').map((seg) => String(seg.userId ?? '')))
+        const missing = removed.filter((seg) => !existing.has(String(seg.userId ?? '')))
+        if (missing.length === 0) continue
+        const named = []
+        for (const seg of missing) {
+          let name = seg.name
+          if (!name && typeof this.adapter.resolveMentionName === 'function') {
+            try { name = await this.adapter.resolveMentionName(row.groupId, seg.userId) } catch { name = undefined }
+          }
+          named.push(name ? { ...seg, name } : seg)
+        }
+        archive.updateMessageSegments(row.groupId, row.messageId, [...named, ...(row.segments || [])])
+        updated += 1
+      }
+    }
+    return updated
   }
 
   /** Persist discovered/known groups in the archive directory (not chat messages, no media). */

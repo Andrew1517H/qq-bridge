@@ -223,10 +223,11 @@ export function downloadUrlForSegment(seg: MessageSegment): string | undefined {
  * Remove leading @ mentions that target configured bot ids (OneBot `at` segments, never nickname strings).
  * Reply segments at the start are preserved.
  */
-export function stripLeadingBotMentions(message: NormalizedGroupMessage, botIds: Iterable<string>): { message: NormalizedGroupMessage; stripped: boolean } {
+export function stripLeadingBotMentions(message: NormalizedGroupMessage, botIds: Iterable<string>): { message: NormalizedGroupMessage; stripped: boolean; removed: MessageSegment[] } {
   const ids = new Set(Array.from(botIds, (id) => String(id).trim()).filter((id) => id.length > 0))
-  if (ids.size === 0) return { message, stripped: false }
+  if (ids.size === 0) return { message, stripped: false, removed: [] }
   const segments = Array.isArray(message.segments) ? [...message.segments] : []
+  const removed: MessageSegment[] = []
   let stripped = false
   let index = 0
   while (index < segments.length) {
@@ -236,6 +237,7 @@ export function stripLeadingBotMentions(message: NormalizedGroupMessage, botIds:
     const targetId = String((seg as any).userId ?? (seg as any).qq ?? '')
     if ((segType === 'mention' || segType === 'at') && ids.has(targetId)) {
       segments.splice(index, 1)
+      removed.push(seg)
       stripped = true
       continue
     }
@@ -245,5 +247,5 @@ export function stripLeadingBotMentions(message: NormalizedGroupMessage, botIds:
     }
     break
   }
-  return { message: stripped ? { ...message, segments } : message, stripped }
+  return { message: stripped ? { ...message, segments } : message, stripped, removed }
 }
