@@ -323,6 +323,9 @@ export class OneBotArchiveService {
     this.archiveDirExplicit = options.archiveDirExplicit === true
     this.mediaDirExplicit = options.mediaDirExplicit === true
     this.chatHistoryDir = normalizeRelativeSubpath(options.chatHistoryDir, { field: 'chatHistoryDir', defaultValue: 'chat-history/onebot' })
+    this.discoveredGroups = new Map()
+    this.knownGroups = []
+    this.groupCachePath = ''
   }
 
   resolveDataDir(dshHome) {
@@ -363,6 +366,8 @@ export class OneBotArchiveService {
     if (!this.accessToken) return { ok: false, error: `缺少 OneBot 群归档 access token（凭据名 ${this.settings.accessTokenRef}）` }
     const dataDir = this.resolveDataDir(dshHome)
     const mediaDir = this.resolveMediaDir(dshHome, dataDir)
+    this.groupCachePath = join(dataDir, 'groups.json')
+    this.loadGroupCache()
     const extraIgnore = Array.isArray(this.settings.ignoreUserIds) ? this.settings.ignoreUserIds : []
     try {
       this.adapter = new LlbotAdapter({
@@ -377,6 +382,7 @@ export class OneBotArchiveService {
         transformMessage: (message) => {
           this.stats.seen += 1
           if (message?.selfId && !this.selfId) this.selfId = String(message.selfId)
+          this.recordGroupSeen(message)
           const decision = shouldArchiveOneBotMessage(message, this.settings, extraIgnore)
           if (!decision.archive) {
             this.stats.skipped += 1
@@ -419,6 +425,81 @@ export class OneBotArchiveService {
     })
     this.running = true
     return { ok: true, dataDir, mediaDir, selfId: this.selfId }
+  }
+
+  /** Persist discovered/known groups in the archive directory (not chat messages, no media). */
+  loadGroupCache() {
+    if (!this.groupCachePath) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.groupCachePath, 'utf8'))
+      if (Array.isArray(parsed?.knownGroups)) {
+        this.knownGroups = parsed.knownGroups.map((group) => ({
+          groupId: String(group?.groupId ?? ''), name: String(group?.name ?? ''),
+          memberCount: Number(group?.memberCount ?? 0) || 0, maxMemberCount: Number(group?.maxMemberCount ?? 0) || 0,
+        })).filter((group) => group.groupId.length > 0)
+      }
+      if (Array.isArray(parsed?.discovered)) {
+        this.discoveredGroups = new Map(parsed.discovered.map((group) => [String(group?.groupId ?? ''), {
+          groupId: String(group?.groupId ?? ''), firstSeenAt: Number(group?.firstSeenAt ?? 0) || 0,
+          lastSeenAt: Number(group?.lastSeenAt ?? 0) || 0, messages: Number(group?.messages ?? 0) || 0,
+        }]).filter(([groupId]) => groupId.length > 0))
+      }
+    } catch { /* first run or corrupt cache: rediscover safely */ }
+  }
+
+  saveGroupCache() {
+    if (!this.groupCachePath) return
+    try {
+      writeFileSync(this.groupCachePath, `${JSON.stringify({ knownGroups: this.knownGroups, discovered: [...this.discoveredGroups.values()] }, null, 2)}\n`, 'utf8')
+    } catch (error) { this.report('保存 OneBot 群发现缓存失败', error) }
+  }
+
+  /** Record a group event even when the group is not on the archive allowlist yet. */
+  recordGroupSeen(message) {
+    const groupId = String(message?.groupId ?? '').trim()
+    if (groupId.length === 0) return
+    const prev = this.discoveredGroups.get(groupId)
+    const now = Date.now()
+    this.discoveredGroups.set(groupId, {
+      groupId, firstSeenAt: Number(prev?.firstSeenAt ?? now), lastSeenAt: now,
+      messages: (Number(prev?.messages) || 0) + 1,
+    })
+    if (prev === undefined) this.saveGroupCache()
+  }
+
+  /** Refresh groups the OneBot account has joined through get_group_list; merge with event sightings. */
+  async refreshGroups() {
+    if (!this.adapter) return { ok: false, error: 'OneBot 群归档尚未启动', groups: this.groupList() }
+    try {
+      const raw = await this.adapter.getGroupList()
+      this.knownGroups = (Array.isArray(raw) ? raw : []).map((group) => ({
+        groupId: String(group?.group_id ?? ''), name: String(group?.group_name ?? ''),
+        memberCount: Number(group?.member_count ?? 0) || 0, maxMemberCount: Number(group?.max_member_count ?? 0) || 0,
+      })).filter((group) => group.groupId.length > 0)
+      this.saveGroupCache()
+      return { ok: true, groups: this.groupList() }
+    } catch (error) {
+      return { ok: false, error: `刷新 OneBot 群列表失败：${error instanceof Error ? error.message : String(error)}`, groups: this.groupList() }
+    }
+  }
+
+  /** Merged, safe view for the settings page: joined groups + groups seen on events. */
+  groupList() {
+    const map = new Map()
+    for (const group of this.knownGroups) {
+      map.set(group.groupId, { ...group, discovered: false, firstSeenAt: 0, lastSeenAt: 0, messages: 0 })
+    }
+    for (const [groupId, seen] of this.discoveredGroups) {
+      const base = map.get(groupId) ?? { groupId, name: '', memberCount: 0, maxMemberCount: 0, discovered: false }
+      map.set(groupId, { ...base, ...seen, discovered: true })
+    }
+    const allowed = this.settings.groups ?? []
+    const mappedIds = new Set(Object.values(this.settings.groupMap ?? {}))
+    return [...map.values()].map((group) => ({
+      ...group,
+      allowed: allowed.includes('*') || allowed.includes(group.groupId),
+      mapped: mappedIds.has(group.groupId),
+    })).sort((a, b) => Number(b.lastSeenAt ?? 0) - Number(a.lastSeenAt ?? 0) || String(a.name || a.groupId).localeCompare(String(b.name || b.groupId)))
   }
 
   /**
@@ -577,6 +658,7 @@ export class OneBotArchiveService {
       stats: { ...this.stats },
       lastError: this.lastError,
       lastEvent: this.lastEvent,
+      groups: this.groupList(),
     }
   }
 

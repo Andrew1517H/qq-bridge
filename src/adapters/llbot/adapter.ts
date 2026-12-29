@@ -138,6 +138,10 @@ export class LlbotAdapter {
     return this.client.getLoginInfo()
   }
 
+  async getGroupList(): Promise<Array<{ group_id: number; group_name?: string; member_count?: number; max_member_count?: number }>> {
+    return this.client.getGroupList()
+  }
+
   stop(): void {
     this.started = false
     try { this.unsubscribe?.() } catch { /* ignore */ }

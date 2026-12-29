@@ -228,7 +228,7 @@ export class QqBridge {
      * 所以它同时也是「这个会话此刻有回合在跑」的判据（interruptActiveTurn 用）。
      */
     this.streaming = new Map()
-    this.state = { allow: [], pending: {}, chats: {}, generations: {}, turnCounts: {}, archive: {} }
+    this.state = { allow: [], allowGroups: [], pending: {}, chats: {}, generations: {}, turnCounts: {}, archive: {}, seenGroups: {} }
     this.statePath = typeof config.stateFile === 'string' && config.stateFile.trim().length > 0
       ? config.stateFile.trim()
       : join(dataRoot, 'state.json')
@@ -274,11 +274,13 @@ export class QqBridge {
       const parsed = JSON.parse(raw)
       this.state = {
         allow: Array.isArray(parsed?.allow) ? parsed.allow.map(String) : [],
+        allowGroups: Array.isArray(parsed?.allowGroups) ? parsed.allowGroups.map(String) : [],
         pending: parsed?.pending !== null && typeof parsed?.pending === 'object' ? parsed.pending : {},
         chats: parsed?.chats !== null && typeof parsed?.chats === 'object' ? parsed.chats : {},
         generations: parsed?.generations !== null && typeof parsed?.generations === 'object' ? parsed.generations : {},
         turnCounts: parsed?.turnCounts !== null && typeof parsed?.turnCounts === 'object' ? parsed.turnCounts : {},
         archive: parsed?.archive !== null && typeof parsed?.archive === 'object' ? parsed.archive : {},
+        seenGroups: parsed?.seenGroups !== null && typeof parsed?.seenGroups === 'object' ? parsed.seenGroups : {},
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.report('读取 QQ 桥接状态失败，按空状态启动', error)
@@ -325,9 +327,18 @@ export class QqBridge {
    * @param userId - QQ openid。
    * @returns 是否放行。
    */
-  isAllowed(userId) {
+  isGroupAllowed(chatId) {
+    const value = String(chatId ?? '').trim()
+    if (value.length === 0) return false
+    const configured = Array.isArray(this.config.allowGroups) ? this.config.allowGroups : []
+    return configured.includes('*') || configured.includes(value)
+      || this.state.allowGroups.includes(value) || this.state.allow.includes(value)
+  }
+
+  isAllowed(userId, message = null) {
     if (this.config.allowFrom.includes('*')) return true
-    return this.config.allowFrom.includes(userId) || this.state.allow.includes(userId)
+    if (this.config.allowFrom.includes(userId) || this.state.allow.includes(userId)) return true
+    return message?.kind === 'group' && this.isGroupAllowed(message.chatId)
   }
 
   /**
@@ -338,8 +349,11 @@ export class QqBridge {
   async offerPairing(message) {
     this.prunePending()
     const now = Date.now()
+    const groupRequest = message.kind === 'group'
     const existing = Object.entries(this.state.pending)
-      .find(([, entry]) => entry?.userId === message.userId)
+      .find(([, entry]) => groupRequest
+        ? entry?.kind === 'group' && String(entry?.chatId ?? '') === String(message.chatId ?? '')
+        : entry?.userId === message.userId)
     if (existing !== undefined) {
       const [code, entry] = existing
       if (now - Number(entry.at ?? 0) < this.config.pairingRateLimitMs) return null
@@ -350,10 +364,38 @@ export class QqBridge {
       userId: message.userId,
       kind: message.kind,
       chatId: message.chatId,
+      ...(groupRequest ? { groupOpenid: message.chatId } : {}),
       at: now,
     }
     await this.save()
+    if (groupRequest) {
+      return `本群还没有被授权使用这个机器人。配对码：${code}\n请在 DSH 设置 → QQ 接入 → 群授权 中批准本群（或执行 /qq approve ${code}），批准后群内成员无需逐个配对。`
+    }
     return `你还没有被授权使用这个机器人。配对码：${code}\n请在 DSH 里执行 /qq approve ${code} 完成授权。`
+  }
+
+  /** 记录官方 QQ 群（即使未授权、尚未映射），设置页据此列出可一键授权的群。 */
+  async noteGroupSeen(message) {
+    if (message?.kind !== 'group') return
+    const chatId = String(message.chatId ?? '').trim()
+    if (chatId.length === 0) return
+    const prev = this.state.seenGroups[chatId]
+    const now = Date.now()
+    this.state.seenGroups = {
+      ...this.state.seenGroups,
+      [chatId]: {
+        chatId,
+        firstAt: Number(prev?.firstAt ?? now),
+        lastAt: now,
+        count: (Number(prev?.count) || 0) + 1,
+      },
+    }
+    if (prev === undefined) {
+      const entries = Object.entries(this.state.seenGroups)
+        .sort(([, a], [, b]) => Number(b?.lastAt ?? 0) - Number(a?.lastAt ?? 0))
+      if (entries.length > 100) this.state.seenGroups = Object.fromEntries(entries.slice(0, 100))
+      await this.save()
+    }
   }
 
   /**
@@ -362,6 +404,7 @@ export class QqBridge {
    * @returns 处理结果摘要。
    */
   async handleInbound(message) {
+    if (message?.kind === 'group') await this.noteGroupSeen(message)
     // 纯附件消息**不能**在这里丢掉：QQ 的图片/文件消息 `content` 为空、内容全在 `attachments` 里，
     // 把这个早退放在附件处理之前，会让「发一张不带文字的饭图」静默消失（r25 的真实故障；
     // 现象是 messagesSeen 涨而 messagesSent 不涨、会话里一条用户回合都没有）。
@@ -369,7 +412,7 @@ export class QqBridge {
     const deliversSomething = message.text.trim().length > 0
       || (this.config.attachments === true && attachments.length > 0)
     if (!deliversSomething) return { outcome: 'empty' }
-    if (!this.isAllowed(message.userId)) {
+    if (!this.isAllowed(message.userId, message)) {
       if (!this.config.pairing) return { outcome: 'denied' }
       const notice = await this.offerPairing(message)
       if (notice === null) return { outcome: 'pairing-rate-limited' }
@@ -2162,11 +2205,23 @@ export class QqBridge {
         connected: this.bind.connected,
       },
       allowFrom: this.config.allowFrom,
+      allowGroupsFrom: Array.isArray(this.config.allowGroups) ? [...this.config.allowGroups] : [],
       allow: [...this.state.allow],
+      allowGroups: [...this.state.allowGroups],
+      seenGroups: Object.entries(this.state.seenGroups).map(([chatId, entry]) => ({
+        chatId,
+        lastAt: Number(entry?.lastAt ?? 0),
+        firstAt: Number(entry?.firstAt ?? 0),
+        count: Number(entry?.count ?? 0),
+        allowed: this.isGroupAllowed(chatId),
+        mappedGroupId: (this.llbotSettings?.groupMap ?? {})[chatId] ?? (this.llbot?.groupForOfficialChat(chatId) ?? null),
+      })).sort((a, b) => b.lastAt - a.lastAt),
       pending: Object.entries(this.state.pending).map(([code, entry]) => ({
         code,
         userId: entry?.userId ?? '',
         kind: entry?.kind ?? '',
+        chatId: entry?.chatId ?? '',
+        groupOpenid: entry?.groupOpenid ?? '',
         at: Number(entry?.at ?? 0),
       })),
       chats: Object.entries(this.state.chats).map(([key, entry]) => ({
@@ -2256,6 +2311,60 @@ export class QqBridge {
     return true
   }
 
+  /** 整群授权：群内成员无需逐个配对。 */
+  async allowGroup(groupId) {
+    const value = String(groupId ?? '').trim()
+    if (value.length === 0) return false
+    const changed = !this.state.allowGroups.includes(value)
+    if (changed) this.state.allowGroups.push(value)
+    for (const [code, entry] of Object.entries(this.state.pending)) {
+      if (entry?.kind === 'group' && String(entry?.chatId ?? entry?.groupOpenid ?? '') === value) delete this.state.pending[code]
+    }
+    await this.save()
+    return changed
+  }
+
+  async revokeGroup(groupId) {
+    const value = String(groupId ?? '').trim()
+    const before = this.state.allowGroups.length
+    this.state.allowGroups = this.state.allowGroups.filter(entry => entry !== value)
+    if (this.state.allowGroups.length === before) return false
+    await this.save()
+    return true
+  }
+
+  /** 一键允许 OneBot 群归档：把数字群号加入 groups 并保存/重启归档服务。 */
+  async allowArchiveGroup(groupId) {
+    const value = String(groupId ?? '').trim()
+    if (!/^\d+$/u.test(value)) return { ok: false, error: 'OneBot 群号必须是数字' }
+    if ((this.llbotSettings?.groups ?? []).includes(value)) {
+      return { ok: true, settings: publicOneBotSettings(this.llbotSettings), warning: null }
+    }
+    return await this.setOneBotSettings({
+      ...this.llbotSettings,
+      groups: [...(this.llbotSettings?.groups ?? []), value],
+    })
+  }
+
+  /** 一键整群授权 + 允许归档 + 映射官方群 openid 到 OneBot 数字群号。 */
+  async linkGroupPair(officialChatId, onebotGroupId) {
+    const chatId = String(officialChatId ?? '').trim()
+    const groupId = String(onebotGroupId ?? '').trim()
+    if (chatId.length === 0) return { ok: false, error: '缺少官方群 openid' }
+    if (!/^\d+$/u.test(groupId)) return { ok: false, error: '请选择有效的 OneBot 数字群号' }
+    await this.allowGroup(chatId)
+    return await this.setOneBotSettings({
+      ...this.llbotSettings,
+      groups: [...new Set([...(this.llbotSettings?.groups ?? []), groupId])],
+      groupMap: { ...(this.llbotSettings?.groupMap ?? {}), [chatId]: groupId },
+    })
+  }
+
+  async refreshOneBotGroups() {
+    if (this.llbot === null || this.llbot === undefined) return { ok: false, error: 'OneBot 群归档尚未启动' }
+    return await this.llbot.refreshGroups()
+  }
+
   /**
    * 用配对码授权一个用户。
    * @param code - 配对码。
@@ -2267,6 +2376,12 @@ export class QqBridge {
     const entry = this.state.pending[key]
     if (entry === undefined) return { ok: false, error: '配对码不存在或已过期' }
     delete this.state.pending[key]
+    if (entry.kind === 'group') {
+      const groupId = String(entry.chatId ?? entry.groupOpenid ?? entry.userId ?? '').trim()
+      if (groupId.length > 0 && !this.state.allowGroups.includes(groupId)) this.state.allowGroups.push(groupId)
+      await this.save()
+      return { ok: true, userId: entry.userId, kind: 'group', chatId: groupId, groupOpenid: groupId }
+    }
     if (!this.state.allow.includes(entry.userId)) this.state.allow.push(entry.userId)
     await this.save()
     return { ok: true, userId: entry.userId, kind: entry.kind, chatId: entry.chatId }

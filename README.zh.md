@@ -4,7 +4,7 @@
 
 TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器人提供只读群上下文，并接入 DeepSeek Harness（DSH）。
 
-链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取归档，以带只读标记的独立上下文条目**增量**注入（新会话/换代/DSH 压缩后重放一次有界窗口；非 user source），唯一真实用户消息是当前请求，当前请求经 NowLuma 归档后的回声不会在同一轮再次注入，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。
+链路：**OneBot 群归档（只收不发）** 把群消息与媒体写入本地 SQLite；**官方 QQ 机器人**照常接收群 @，DSH 插件按「官方群 openid → OneBot 群号」映射取归档，以带只读标记的独立上下文条目**增量**注入（新会话/换代/DSH 压缩后重放一次有界窗口；非 user source），唯一真实用户消息是当前请求，当前请求经 NowLuma 归档后的回声不会在同一轮再次注入；群可整群授权（`allowGroups`），群内成员无需逐个配对；设置页列出最近见到的官方群与发现的接收端群，支持一键授权/取消、允许归档、刷新（`get_group_list`）和映射，再由官方机器人 API 回复。OneBot 群归档不发送消息，也不自行触发 DSH 回合。
 
 ## 模块
 
@@ -28,7 +28,7 @@ TypeScript 工具包：通过 OneBot v11 归档 QQ 群聊、为官方 QQ 机器�
 ```bash
 npm install
 npm run build       # tsc -> dist/
-npm test            # 构建 + 58 个 node:test 用例
+npm test            # 构建 + 61 个 node:test 用例
 npm run update-check                 # 人类可读报告
 npm run update-check -- --json       # JSON 输出
 ```
