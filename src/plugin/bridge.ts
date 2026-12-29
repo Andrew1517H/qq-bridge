@@ -48,6 +48,7 @@ import {
   OneBotArchiveService,
   normalizeOneBotSettings,
   publicOneBotSettings,
+  REPLY_LEASE_RENEWAL_TEXT,
   composeOfficialContext,
   composeOfficialPrompt,
   composeOfficialTurnPrompt,
@@ -224,6 +225,8 @@ export class QqBridge {
     this.lastWorkspaceHistory = null
     this.queues = new Map()
     this.latestReply = new Map()
+    /** Per-chat active turn used for the receiver @ lease renewal: key -> { message, timer, intervalMs, inFlight }. */
+    this.replyLeaseRenewals = new Map()
     /**
      * 正在跑的回合的「实时分段发送」状态：sessionId → { turnStart, messages, sentLen,
      * firstSent, lastSentAt, sending, message }。回合一结束（正常 flush / 超时 / 抛错）就删掉，
@@ -455,6 +458,13 @@ export class QqBridge {
       await this.deliver(message, notice)
       return { outcome: 'pairing-offered' }
     }
+    // 接收端账号为官方回合补发的 @ 续租：不是用户请求，不进命令/队列/模型，只刷新当前回合的被动回复目标。
+    if (message.kind === 'group' && String(message.text ?? '').trim() === REPLY_LEASE_RENEWAL_TEXT) {
+      const lease = this.replyLeaseRenewals.get(`${message.kind}:${message.chatId}`)
+      if (lease === undefined) return { outcome: 'lease-renewal-ignored' }
+      lease.message.messageId = message.messageId
+      return { outcome: 'lease-renewal' }
+    }
     // QQ 侧命令（见 `qq-commands.js`）：白名单内的命令在这里就地处理，**不进队列、不进模型**。
     // 放在入队之前是刻意的——`/stop` 只有在"这一轮还在跑"时才有意义，若排进同聊天的队列，
     // 它得等那一轮跑完才被处理，那时已经没有可打断的东西了。
@@ -485,6 +495,54 @@ export class QqBridge {
   isBusy(key) {
     const queue = this.queues.get(key)
     return queue !== undefined && queue.running === true
+  }
+
+  /**
+   * 官方回合进行中定时让接收端补 @ 官方机器人，换取新的 passive reply msg_id。
+   * 只有存在可以发送的 OneBot 服务、映射且授权的群时才启用；0 表示关闭。
+   * @param message - 当前回合的入站消息（续租时直接刷新它的 messageId，后续正文/媒体投递都会用新目标）。
+   */
+  beginReplyLeaseRenewal(message) {
+    const interval = Number(this.config.replyLeaseRenewalMs ?? 240_000)
+    if (!Number.isFinite(interval) || interval <= 0) return
+    if (message?.kind !== 'group') return
+    if (!this.llbot || typeof this.llbot.canSendReplyLeaseRenewal !== 'function') return
+    if (this.llbot.canSendReplyLeaseRenewal(message.chatId) !== true) return
+    const key = `${message.kind}:${message.chatId}`
+    this.endReplyLeaseRenewal(message)
+    const entry = { message, intervalMs: Math.floor(interval), timer: null, inFlight: false }
+    this.replyLeaseRenewals.set(key, entry)
+    this.scheduleReplyLeaseRenewal(key, entry)
+  }
+
+  scheduleReplyLeaseRenewal(key, entry) {
+    if (this.replyLeaseRenewals.get(key) !== entry) return
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      if (this.replyLeaseRenewals.get(key) !== entry || entry.inFlight) return
+      entry.inFlight = true
+      Promise.resolve(this.llbot?.sendReplyLeaseRenewal?.(entry.message.chatId))
+        .then((result) => {
+          if (result?.ok !== true) {
+            this.report('发送 QQ 被动回复续租消息失败', new Error(String(result?.error ?? 'unknown')))
+          }
+        })
+        .catch((error) => this.report('发送 QQ 被动回复续租消息失败', error))
+        .finally(() => {
+          entry.inFlight = false
+          if (this.replyLeaseRenewals.get(key) === entry) this.scheduleReplyLeaseRenewal(key, entry)
+        })
+    }, entry.intervalMs)
+    entry.timer.unref?.()
+  }
+
+  /** Stop the current chat's lease renewal timer when its model turn ends. */
+  endReplyLeaseRenewal(message) {
+    const key = `${message.kind}:${message.chatId}`
+    const entry = this.replyLeaseRenewals.get(key)
+    if (entry === undefined) return
+    if (entry.timer) clearTimeout(entry.timer)
+    this.replyLeaseRenewals.delete(key)
   }
 
   /**
@@ -1686,6 +1744,8 @@ export class QqBridge {
   async runTurnOnce(message, sessionId, chat) {
     try {
       const tenant = chat ?? this.chatContext(message)
+      const chatKey = tenant?.key ?? `${message.kind}:${message.chatId}`
+      this.beginReplyLeaseRenewal(message)
       const sharedDir = tenant?.sharedDir ?? this.sharedWorkspaceDir()
       const route = chooseWorkScope(message, sharedDir)
       this.chatScopes.set(tenant?.key ?? `${message.kind}:${message.chatId}`, route.scope)
@@ -1718,7 +1778,6 @@ export class QqBridge {
       }
       // Static workspace/format/attachment/outbound rules are injected once when a conversation starts;
       // each subsequent user message carries only the current route and the request itself.
-      const chatKey = tenant?.key ?? `${message.kind}:${message.chatId}`
       const alreadySeeded = this.state.contextSeeded?.[sessionId] === true
       const legacySeeded = this.state.chats?.[chatKey]?.sessionId === sessionId
       const canInjectStatic = typeof agent.inject === 'function'
@@ -1775,6 +1834,8 @@ export class QqBridge {
       this.report('处理 QQ 消息失败', error)
       await this.deliver(message, '抱歉，处理你这条消息时我这边出了点问题。').catch(() => {})
       return null
+    } finally {
+      this.endReplyLeaseRenewal(message)
     }
   }
 

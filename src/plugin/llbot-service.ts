@@ -49,6 +49,8 @@ export const DEFAULT_LLBOT_SETTINGS = DEFAULT_ONEBOT_SETTINGS
 const KEYWORD_RELAY_QUEUE_FILE = 'keyword-relay-queue.json'
 const KEYWORD_RELAY_QUEUE_MAX = 200
 const KEYWORD_RELAY_MAX_ATTEMPTS = 5
+/** Fixed marker text used by the receiver account to keep the official bot's passive reply window alive. */
+export const REPLY_LEASE_RENEWAL_TEXT = '（续租：请继续处理上一条消息）'
 /** Bounded startup history catch-up: one newest page plus older pages until the archive watermark. */
 const HISTORY_CATCH_UP_PAGE_SIZE = 100
 const HISTORY_CATCH_UP_MAX_PAGES = 5
@@ -971,6 +973,55 @@ export class OneBotArchiveService {
       ],
     })
     return sent?.message_id ?? null
+  }
+
+  /**
+   * Whether this service can post the fixed lease-renewal @ for an official group right now.
+   * Requires a running service, mapped authorized group, numeric official bot target and a live client.
+   * @param officialChatId - Official QQ group openid.
+   */
+  canSendReplyLeaseRenewal(officialChatId) {
+    if (this.running !== true) return false
+    const client = this.adapter?.client
+    if (!client || typeof client.call !== 'function') return false
+    const groupId = resolveOneBotGroupId(this.settings.groupMap, officialChatId)
+    if (groupId === null) return false
+    if (this.relayTargetId() === undefined) return false
+    if (typeof this.canRelayGroup === 'function' && this.canRelayGroup(groupId) !== true) return false
+    return true
+  }
+
+  /**
+   * Post a fixed-format @ official-bot message through the receiver account to refresh the passive reply window.
+   * This is independent of keyword-relay matching/cooldown but still requires a mapped, authorized group.
+   * @param officialChatId - Official QQ group openid.
+   * @returns `{ ok, messageId }` or `{ ok: false, error }`.
+   */
+  async sendReplyLeaseRenewal(officialChatId) {
+    if (this.running !== true) return { ok: false, error: 'OneBot 群归档未运行' }
+    const client = this.adapter?.client
+    if (!client || typeof client.call !== 'function') return { ok: false, error: 'OneBot 客户端尚未就绪' }
+    const groupId = resolveOneBotGroupId(this.settings.groupMap, officialChatId)
+    if (groupId === null) return { ok: false, error: '官方群没有映射到 OneBot 群号' }
+    const targetId = this.relayTargetId()
+    if (targetId === undefined) return { ok: false, error: '未在 officialBotIds 中配置数字 QQ 号的官方机器人账号' }
+    if (typeof this.canRelayGroup === 'function' && this.canRelayGroup(groupId) !== true) {
+      return { ok: false, error: '官方群未授权' }
+    }
+    try {
+      const sent = await client.call('send_group_msg', {
+        group_id: Number(groupId),
+        message: [
+          { type: 'at', data: { qq: targetId } },
+          { type: 'text', data: { text: ' ' + REPLY_LEASE_RENEWAL_TEXT } },
+        ],
+      })
+      return { ok: true, messageId: sent?.message_id ?? null }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.report('发送 OneBot 被动回复续租消息失败', error instanceof Error ? error : new Error(detail))
+      return { ok: false, error: detail }
+    }
   }
 
   /** Send queued keyword wakes in order once the official bot is connected. At-least-once across crashes. */
